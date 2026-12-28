@@ -48,6 +48,8 @@ class MainActivity : Activity() {
     private var code = ""
     private var desktop = false
     private var catalog: JSONObject? = null
+    private var transferring = false
+    @Volatile private var transferThread: Thread? = null
 
     private data class Model(
         val name: String,
@@ -66,7 +68,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        executor.shutdown()
+        executor.shutdownNow()
         super.onDestroy()
     }
 
@@ -184,6 +186,7 @@ class MainActivity : Activity() {
                 addView(label(tree?.toString() ?: "Choose a shared folder with the system file picker.", 13f, muted))
                 addView(
                     button("Choose folder", true) {
+                        if (transferring) return@button
                         startActivityForResult(
                             Intent(
                                 Intent.ACTION_OPEN_DOCUMENT_TREE,
@@ -195,22 +198,23 @@ class MainActivity : Activity() {
                         )
                     },
                 )
-                addView(
-                    button("Import model weight") {
-                        if (tree ==
-                            null
-                        ) {
-                            message("Choose a library folder first")
-                        } else {
-                            startActivityForResult(
-                                Intent(
-                                    Intent.ACTION_OPEN_DOCUMENT,
-                                ).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
-                                2,
-                            )
-                        }
-                    },
-                )
+                addView(button("Import GGUF file") {
+                    if (requireLibrary()) {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                            .setType("*/*").addCategory(Intent.CATEGORY_OPENABLE)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        startActivityForResult(intent, 2)
+                    }
+                })
+                addView(button("Import bundle folder") {
+                    if (requireLibrary()) {
+                        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        startActivityForResult(intent, 3)
+                    }
+                })
+                addView(button("Download from Hugging Face") { if (requireLibrary()) downloadDialog() })
+                if (transferring) addView(button("Cancel transfer") { transferThread?.interrupt() })
                 addView(button("Refresh") { refreshLocal() })
             },
         )
@@ -276,10 +280,12 @@ class MainActivity : Activity() {
             }
         } else if (request == 2) {
             importWeight(uri)
+        } else if (request == 3) {
+            importBundle(uri)
         }
     }
 
-    private fun refreshLocal() {
+    private fun refreshLocal(completion: String? = null) {
         val root =
             tree ?: return
         work {
@@ -290,7 +296,7 @@ class MainActivity : Activity() {
                 models =
                     found.sortedBy { it.name.lowercase() }
                 ;render()
-                message("${models.size} model files")
+                message(completion ?: "${models.size} model files")
             }
         }
     }
@@ -314,6 +320,7 @@ class MainActivity : Activity() {
             while (cursor.moveToNext()) {
                 val child = cursor.getString(0)
                 val name = cursor.getString(1)
+                if (name.startsWith('.')) continue
                 val mime = cursor.getString(2)
                 if (mime ==
                     DocumentsContract.Document.MIME_TYPE_DIR
@@ -328,80 +335,134 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun importWeight(source: Uri) {
-        val root = tree ?: return
-        work {
-            val name =
-                contentResolver.query(source, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                    if (it.moveToFirst())it.getString(0)else null
+    private fun requireLibrary(): Boolean {
+        if (transferring) {
+            message("A transfer is already running.")
+            return false
+        }
+        if (tree == null) {
+            message("Choose a library folder first.")
+            return false
+        }
+        return true
+    }
+
+    private fun importWeight(source: Uri) = transfer { library ->
+        val name = library.name(source)
+        library.importWeight(source, name)
+        "Imported $name"
+    }
+
+    private fun importBundle(source: Uri) = transfer { library ->
+        val sourceLibrary = SafLibrary(contentResolver, source)
+        val sourceId = DocumentsContract.getDocumentId(sourceLibrary.root)
+        val targetId = DocumentsContract.getDocumentId(library.root)
+        require(source.authority != library.root.authority ||
+            (sourceId != targetId && !targetId.startsWith("$sourceId/"))) {
+            "Choose a source folder that does not contain the library."
+        }
+        val entries = sourceLibrary.bundle()
+        ModelBundles.validate(entries.keys, { sourceLibrary.read(entries.getValue(it).uri) }, { entries.getValue(it).bytes })
+        val name = sourceLibrary.name(sourceLibrary.root)
+        library.publishBundle(name, entries.keys.sorted(), { path, output ->
+            val entry = entries.getValue(path)
+            sourceLibrary.read(entry.uri).use { copyAndHash(it, output, entry.bytes) }
+        }, ::transferProgress)
+        "Imported bundle $name"
+    }
+
+    private fun transferProgress(status: String) = runOnUiThread {
+        if (!isDestroyed && transferring) message(status)
+    }
+
+    private fun transfer(action: (SafLibrary) -> String) {
+        if (!requireLibrary()) return
+        val selected = tree ?: return
+        transferring = true
+        render()
+        message("Preparing transfer…")
+        executor.execute {
+            transferThread = Thread.currentThread()
+            val result = try {
+                action(SafLibrary(contentResolver, selected))
+            } catch (error: Exception) {
+                if (error is InterruptedException || Thread.currentThread().isInterrupted) {
+                    "Transfer canceled."
+                } else {
+                    error.message ?: "Transfer failed."
                 }
-                    ?: error("Unknown filename")
-            require(name.endsWith(".gguf", true) || name.endsWith(".safetensors", true)) { "Choose a GGUF or SafeTensors file" }
-            require(!name.contains('/')) { "Invalid name" }
-            val existing = mutableListOf<Model>()
-            collect(root, DocumentsContract.getTreeDocumentId(root), existing, mutableSetOf())
-            require(
-                existing.none {
-                    it.name ==
-                        name
-                },
-            ) { "Model name already exists" }
-            val parent = DocumentsContract.buildDocumentUriUsingTree(root, DocumentsContract.getTreeDocumentId(root))
-            val stage =
-                DocumentsContract.createDocument(
-                    contentResolver,
-                    parent,
-                    "application/octet-stream",
-                    ".uma-${java.util.UUID.randomUUID()}",
-                ) ?: error("Provider cannot create file")
-            try {
-                val original = MessageDigest.getInstance("SHA-256")
-                contentResolver.openInputStream(source)!!.use { input ->
-                    contentResolver.openOutputStream(stage, "w")!!.use { output ->
-                        val buffer =
-                            ByteArray(1024 * 1024)
-                        ;while (true) {
-                            val count = input.read(buffer)
-                            if (count <
-                                0
-                            ) {
-                                break
-                            }
-                            original.update(buffer, 0, count)
-                            output.write(buffer, 0, count)
-                        }
-                    }
+            } finally {
+                transferThread = null
+                Thread.interrupted()
+            }
+            runOnUiThread {
+                if (!isDestroyed) {
+                    transferring = false
+                    render()
+                    message(result)
+                    if (result.startsWith("Imported ") || result.startsWith("Downloaded ")) refreshLocal(result)
                 }
-                val copied = MessageDigest.getInstance("SHA-256")
-                contentResolver.openInputStream(stage)!!.use { input ->
-                    val buffer =
-                        ByteArray(1024 * 1024)
-                    ;while (true) {
-                        val count = input.read(buffer)
-                        if (count <
-                            0
-                        ) {
-                            break
-                        }
-                        copied.update(buffer, 0, count)
-                    }
-                }
-                require(original.digest().contentEquals(copied.digest())) { "Copy verification failed" }
-                require(DocumentsContract.renameDocument(contentResolver, stage, name) != null) { "Provider could not finalize import" }
-                runOnUiThread {
-                    message("Imported and verified $name")
-                    refreshLocal()
-                }
-            } catch (
-                e: Exception,
-            ) {
-                try {
-                    DocumentsContract.deleteDocument(contentResolver, stage)
-                } catch (_: Exception) {
-                }
-                throw e
             }
         }
+    }
+
+    private fun downloadDialog() {
+        val fields = column()
+        val repository = EditText(this).apply { hint = "owner/model"; setSingleLine(true) }
+        val revision = EditText(this).apply { hint = "Revision"; setText("main"); setSingleLine(true) }
+        val token = EditText(this).apply {
+            hint = "Access token (optional)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        listOf(repository, revision, token).forEach(fields::addView)
+        AlertDialog.Builder(this).setTitle("Download from Hugging Face").setView(fields)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Inspect revision") { _, _ ->
+                val repo = repository.text.toString().trim()
+                val branch = revision.text.toString().trim()
+                val secret = token.text.toString().trim()
+                token.text.clear()
+                work {
+                    val client = HubClient(repo, secret)
+                    val snapshot = client.inspect(branch)
+                    runOnUiThread { if (!isDestroyed) chooseDownload(client, snapshot) }
+                }
+            }.show()
+    }
+
+    private fun chooseDownload(client: HubClient, snapshot: HubSnapshot) {
+        val variants = buildList {
+            if (snapshot.files.any { it.path.endsWith(".safetensors") }) add("")
+            addAll(snapshot.files.map { it.path }.filter { it.endsWith(".gguf") && ModelBundles.safePath(it) })
+        }
+        if (variants.isEmpty()) {
+            message("This revision has no supported weight files.")
+            return
+        }
+        val names = variants.map { it.ifEmpty { "Complete SafeTensors / MLX bundle" } }
+        AlertDialog.Builder(this).setTitle("Choose weights").setItems(names.toTypedArray()) { _, index ->
+            val variant = variants[index]
+            val files = try { ModelBundles.selection(snapshot, variant) } catch (error: Exception) {
+                message(error.message ?: "Invalid selection.")
+                return@setItems
+            }
+            val bytes = files.mapNotNull { it.bytes }.sum()
+            val size = android.text.format.Formatter.formatFileSize(this, bytes)
+            val unknown = if (files.any { it.bytes == null }) " known" else ""
+            AlertDialog.Builder(this).setTitle("Download ${files.size} files")
+                .setMessage("$size$unknown\nLicense: ${snapshot.license}\nCommit: ${snapshot.revision}\nRetry the same revision to reuse verified weights.")
+                .setNegativeButton("Cancel", null).setPositiveButton("Download") { _, _ ->
+                    val key = variant.substringAfterLast('/').take(100).ifEmpty { "checkpoint" }
+                    val name = client.repo.replace("/", "--") + "-" + snapshot.revision.take(12) + "-" + key
+                    transfer { library ->
+                        val byPath = files.associateBy { it.path }
+                        library.publishBundle(name, files.map { it.path }, { path, output ->
+                            client.download(byPath.getValue(path), snapshot.revision, output)
+                        }, ::transferProgress, resume = byPath)
+                        "Downloaded bundle $name"
+                    }
+                }.show()
+        }.setNegativeButton("Cancel", null).show()
     }
 
     private fun showDesktop() {

@@ -581,3 +581,106 @@ fn real_engines_generate_from_shared_download() {
         short_sample(&kobold_text)
     );
 }
+
+#[test]
+#[ignore = "Requires a workspace-local isolated Ollama server and a pre-imported GGUF fixture"]
+fn real_ollama_manifest_survives_shared_blob_migration() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.build/engine-qa/ollama");
+    let model_root = root.join("models");
+    let manifest_path = model_root.join("manifests/registry.ollama.ai/library/uma-qa/latest");
+    let original = fs::read(&manifest_path).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    let layer = manifest["layers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|layer| layer["mediaType"] == "application/vnd.ollama.image.model")
+        .unwrap();
+    let blob_name = layer["digest"].as_str().unwrap().replace(':', "-");
+    let blobs = model_root.join("blobs");
+    let blob = blobs.join(&blob_name);
+    let actual = scan(&blobs)
+        .unwrap()
+        .models
+        .into_iter()
+        .find(|model| model.name == blob_name)
+        .unwrap();
+    let fixture = Fixture::new();
+    let library = fixture.dir("library");
+    let job = preview(&library, &actual).unwrap();
+    let job = apply(&library, &job.id).unwrap();
+    assert!(same_file::is_same_file(&blob, &job.entries[0].destination).unwrap());
+    assert_eq!(fs::read(&manifest_path).unwrap(), original);
+    let agent = ureq::AgentBuilder::new()
+        .timeout_read(std::time::Duration::from_secs(90))
+        .build();
+    let result: serde_json::Value = agent
+        .post("http://127.0.0.1:17434/api/generate")
+        .send_json(serde_json::json!({
+            "model":"uma-qa", "prompt":"Once upon a time", "raw":true,
+            "stream":false, "keep_alive":0, "options":{"num_ctx":256,"num_predict":8}
+        }))
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(result["eval_count"].as_u64().unwrap_or(0) > 0, "{result}");
+    finalize(&library, &job.id).unwrap();
+    assert_eq!(fs::read(&manifest_path).unwrap(), original);
+    assert!(same_file::is_same_file(&blob, &job.entries[0].destination).unwrap());
+    println!(
+        "Ollama generated {} tokens through its original manifest using the shared blob",
+        result["eval_count"]
+    );
+}
+
+#[test]
+#[ignore = "Requires Transformers, PyTorch and MLX-LM in a workspace-local Python environment"]
+fn real_checkpoint_runtimes_generate_from_shared_weights() {
+    use std::process::Command;
+    let workspace = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .unwrap();
+    let python = workspace.join(".build/engine-qa/venv/bin/python");
+    let script = workspace.join("qa/engine-checkpoints.py");
+    let evidence = Fixture::new();
+    let source = evidence.dir("source");
+    let library = evidence.dir("library");
+    let run = |mode: &str, path: &Path| {
+        let result = Command::new(&python)
+            .current_dir(&evidence.0)
+            .env("HF_HOME", workspace.join(".build/engine-qa/hf"))
+            .env("XDG_CACHE_HOME", workspace.join(".build/engine-qa/cache"))
+            .env("PYTHONDONTWRITEBYTECODE", "1")
+            .arg(&script)
+            .arg(mode)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{mode} failed:\n{}\n{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8_lossy(&result.stdout).into_owned()
+    };
+    run("prepare", &source);
+    for (engine, format) in [("transformers", Format::SafeTensors), ("mlx", Format::Mlx)] {
+        if engine == "mlx" {
+            run("prepare-mlx", &source);
+        }
+        let engine_root = source.join(engine);
+        let scanned = scan(&engine_root).unwrap();
+        assert_eq!(scanned.models.len(), 1, "{}", scanned.warnings.join(";"));
+        assert_eq!(scanned.models[0].format, format);
+        let job = preview(&library, &scanned.models[0]).unwrap();
+        let job = apply(&library, &job.id).unwrap();
+        for entry in &job.entries {
+            assert!(same_file::is_same_file(&entry.source, &entry.destination).unwrap());
+        }
+        let generated = run(engine, &job.model.root);
+        println!("{generated}");
+        finalize(&library, &job.id).unwrap();
+    }
+}

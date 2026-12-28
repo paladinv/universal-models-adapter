@@ -7,17 +7,21 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		33BBA6FFB8C1C57BC6E85282 /* ModelBundles.swift in Sources */ = {isa = PBXBuildFile; fileRef = A97FC96247358CCD38715798 /* ModelBundles.swift */; };
 		BB0E1EAD4A5D14135028A8F1 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 83DA8477F4D209444D0BF357 /* Assets.xcassets */; };
+		C057ED6F11EFA1CAC5930E60 /* HubDownloadView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 14B5F09FC3A52895745B3229 /* HubDownloadView.swift */; };
 		E10D68AFBCE9A04316168DD3 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 1BA9C7E739AE3ABC4F516FE8 /* PrivacyInfo.xcprivacy */; };
 		F4D06CB92864FAE242959369 /* UniversalModelsAdapterApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58E83027A9399F2573954B8B /* UniversalModelsAdapterApp.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		14B5F09FC3A52895745B3229 /* HubDownloadView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HubDownloadView.swift; sourceTree = "<group>"; };
 		17A5B7AAE41B9612202C0422 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		1BA9C7E739AE3ABC4F516FE8 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		58E83027A9399F2573954B8B /* UniversalModelsAdapterApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UniversalModelsAdapterApp.swift; sourceTree = "<group>"; };
 		83DA8477F4D209444D0BF357 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		92B11176068DA5B5B18DB3E6 /* UniversalModelsAdapter.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = UniversalModelsAdapter.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A97FC96247358CCD38715798 /* ModelBundles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelBundles.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
@@ -25,7 +29,9 @@
 			isa = PBXGroup;
 			children = (
 				83DA8477F4D209444D0BF357 /* Assets.xcassets */,
+				14B5F09FC3A52895745B3229 /* HubDownloadView.swift */,
 				17A5B7AAE41B9612202C0422 /* Info.plist */,
+				A97FC96247358CCD38715798 /* ModelBundles.swift */,
 				1BA9C7E739AE3ABC4F516FE8 /* PrivacyInfo.xcprivacy */,
 				58E83027A9399F2573954B8B /* UniversalModelsAdapterApp.swift */,
 			);
@@ -120,6 +126,8 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C057ED6F11EFA1CAC5930E60 /* HubDownloadView.swift in Sources */,
+				33BBA6FFB8C1C57BC6E85282 /* ModelBundles.swift in Sources */,
 				F4D06CB92864FAE242959369 /* UniversalModelsAdapterApp.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

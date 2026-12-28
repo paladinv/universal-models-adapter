@@ -14,7 +14,7 @@ The [functional QA specification](QA.md) is the release test matrix. The followi
 | Windows | Build script and desktop sources are present. This Mac has no Windows host or WebView2 environment for an executable build or NTFS acceptance run. |
 | Android | Gradle 8.13 built a debug APK for Android API 26+ using SDK Platform 35 and Build Tools 35. APK manifest and debug signature were verified. A real-device run remains open. |
 | Real shared GGUF inference (Q09) | llama.cpp `b13759` and KoboldCpp `v1.127.1` both generated text from one 19,077,344-byte GGUF payload through different hard-linked engine paths. The test confirmed file identity, released the two original copies after inference, and verified the surviving payload hashes. [Verified model revision](https://huggingface.co/ggml-org/tiny-llamas/tree/99dd1a73db5a37100bd4ae633f4cfce6560e1567), [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases/tag/b13759), [KoboldCpp release](https://github.com/LostRuins/koboldcpp/releases/tag/v1.127.1) |
-| Other engine acceptance (Q07–Q08, Q10–Q14) | LM Studio, vLLM, Transformers, MLX-LM and Ollama require additional real-engine runs. The installed Ollama process crashed during startup in this environment. |
+| Other engine acceptance (Q07–Q08, Q10–Q14) | LM Studio, vLLM, Transformers, MLX-LM and Ollama require additional real-engine runs. The first Ollama startup failed in the sandbox. The follow-up below records the isolated server and remaining inference blocker. |
 
 Run the checks with project-local output paths:
 
@@ -37,10 +37,35 @@ The browser GUI test is `qa/desktop-ui.mjs`. With Playwright and Chromium instal
 
 The real-engine test is `real_engines_generate_from_shared_download` in `desktop/src-tauri/tests/workflows.rs`. Set `UMA_LLAMA_COMPLETION` and `UMA_KOBOLDCPP` to trusted engine executables, and run it with the same workspace-scoped Cargo settings as the TLS test. It requires access to Hugging Face and uses a disposable workspace library.
 
+## Mobile transfer and engine follow-up
+
+| Target | Evidence and status |
+| --- | --- |
+| iOS | Built the updated simulator app. The production bundle code passed the macOS fixture workflow for staged publication, retry, collision, missing shards, case collisions, and unsafe index paths. A workspace-local simulator runtime inventory succeeded, but automatic approval review timed out on the boot request and retry. The paired physical iPhone was excluded at the user’s request. |
+| Android | Gradle built the first complete import/download implementation against SDK 35. A subsequent Gradle run for the final retry and integrity changes hit the local socket sandbox, and its approval review timed out. The updated Kotlin sources compiled directly with the cached compiler and Android SDK. D8, ZIP alignment and debug signing produced a verified APK using the unchanged Gradle-built resources. No Android device was connected. |
+| Windows 11 | Found an existing suspended Parallels VM. Its edition rejected command-line guest access and Computer Use was not approved for Parallels. No Windows build or NTFS run is recorded. |
+| Ollama 0.20.0 | Started a workspace-isolated loopback server, imported the pinned public GGUF, and exercised migration of its model blob while checking that the native tag manifest remained byte-identical. The sandbox denied the loopback generation request. Approval review timed out, so generation and post-inference cleanup remain unverified. |
+| LM Studio | The installed CLI rejected an absolute workspace path as an unknown model key. An isolated model-directory configuration is needed to test runtime generation without modifying the existing model library. |
+| Transformers and MLX-LM | Installed the runtimes into a workspace-local Python environment and added a real-generation QA workflow. The restricted PyTorch process aborted during fixture preparation with an Xbyak runtime error. Permission review timed out. No Transformers or MLX inference is recorded. |
+| vLLM | No running Linux backend or usable local runtime was available. The engine fixture runner includes a vLLM case for a supported host. |
+
+Mobile fixture command, with build products and logs restricted to the workspace:
+
+```sh
+mkdir -p .build/tmp .build/mobile-qa/swift-cache .build/mobile-qa/fixtures
+TMPDIR="$PWD/.build/tmp" xcrun swiftc \
+  -module-cache-path "$PWD/.build/mobile-qa/swift-cache" \
+  mobile/ios/UniversalModelsAdapter/ModelBundles.swift qa/mobile-bundles.swift \
+  -o .build/mobile-qa/mobile-bundles > .build/mobile-qa/swift-fixtures.log 2>&1
+.build/mobile-qa/mobile-bundles "$PWD/.build/mobile-qa/fixtures" >> .build/mobile-qa/swift-fixtures.log 2>&1
+```
+
+The additional opt-in integration tests are `real_ollama_manifest_survives_shared_blob_migration` and `real_checkpoint_runtimes_generate_from_shared_weights`. They require workspace-local runtime fixtures, a loopback-only Ollama process, or a local Python environment with Transformers and MLX-LM. See `qa/engine-checkpoints.py` for the checkpoint generator and inference driver.
+
 ## Release work still open
 
 - Run the full real-engine matrix including engine upgrades, model garbage collection, Windows filesystem edge cases, pinned releases and actual inference. Treat compatibility labels as candidates until that evidence exists.
 - Build and exercise the Windows app. Verify iOS and Android shared folder access, cold start, permission revocation, and multi-gigabyte behavior on actual devices.
 - Verify desktop pairing over a real private VPN and LAN. The first implementation uses manual HTTPS endpoint entry and existing migration jobs. Discovered hosts, new remote import/scan jobs, and persistent desktop pairing are later work.
-- Mobile download management, complete-bundle import workflows inside the apps, and copy fallback are incomplete. Users can arrange complete bundles through their platform’s file manager.
+- Exercise mobile downloads and complete-bundle imports on Files and SAF providers. The new flows reuse verified completed weights. Byte-level transfer resume, background completion, and a consumer copy fallback remain open.
 - Catalog cleanup and uninstall workflows, migration cancellation after staging starts, and signing/notarization/store release remain open. Exact engine versions, installers, and privacy reports are release gates.

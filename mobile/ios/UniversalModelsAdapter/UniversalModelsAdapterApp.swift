@@ -22,6 +22,8 @@ final class Library: ObservableObject {
   @Published var models: [LocalModel] = []
   @Published var status = "Select a folder in Files to begin."
   @Published var busy = false
+  private var transfer: Task<String, Error>?
+  @Published var transferring = false
   private let bookmarkKey = "uma.library.bookmark"
 
   init() {
@@ -49,8 +51,8 @@ final class Library: ObservableObject {
       refresh()
     } catch { status = error.localizedDescription }
   }
-  func refresh() {
-    guard let folder else { return }
+  func refresh(completion: String? = nil) {
+    guard let folder, !busy else { return }
     busy = true
     Task {
       let result = await Task.detached { () -> Result<[LocalModel], Error> in
@@ -77,7 +79,7 @@ final class Library: ObservableObject {
       switch result {
       case .success(let found):
         models = found
-        status = "\(found.count) model weight files"
+        status = completion ?? "\(found.count) model weight files"
       case .failure(let error):
         status = error.localizedDescription
         models = []
@@ -85,53 +87,113 @@ final class Library: ObservableObject {
       busy = false
     }
   }
+  func cancelTransfer() {
+    transfer?.cancel()
+  }
+
   func importFile(_ source: URL) {
-    guard let folder else {
-      status = "Select a library folder first."
-      return
-    }
-    guard ["gguf", "safetensors"].contains(source.pathExtension.lowercased()) else {
-      status =
-        "Select a GGUF or SafeTensors weight file. Import complete checkpoint folders using Files."
-      return
-    }
-    busy = true
-    Task {
-      let result = await Task.detached { () -> String in
-        let a = source.startAccessingSecurityScopedResource()
-        let b = folder.startAccessingSecurityScopedResource()
-        defer {
-          if a { source.stopAccessingSecurityScopedResource() }
-          if b { folder.stopAccessingSecurityScopedResource() }
-        }
-        let target = folder.appendingPathComponent(source.lastPathComponent)
-        let stage = folder.appendingPathComponent(".uma-\(UUID().uuidString)")
-        do {
-          if FileManager.default.fileExists(atPath: target.path) {
-            throw CocoaError(.fileWriteFileExists)
-          }
-          try FileManager.default.copyItem(at: source, to: stage)
-          guard try digest(source) == digest(stage) else { throw CocoaError(.fileReadCorruptFile) }
-          try FileManager.default.moveItem(at: stage, to: target)
-          return "Imported and verified \(source.lastPathComponent)"
-        } catch {
-          try? FileManager.default.removeItem(at: stage)
-          return error.localizedDescription
-        }
-      }.value
-      busy = false
-      refresh()
-      status = result
+    performTransfer { library, report in
+      report("Verifying selected model…")
+      let name = source.lastPathComponent
+      guard name.lowercased().hasSuffix(".gguf"), ModelBundles.safePath(name),
+        ModelBundles.split(name) == nil
+      else { throw BundleFailure("Use Import bundle folder for SafeTensors, MLX, or split GGUF.") }
+      let access = source.startAccessingSecurityScopedResource()
+      defer { if access { source.stopAccessingSecurityScopedResource() } }
+      let stage = library.appendingPathComponent(".uma-\(UUID().uuidString)")
+      defer { try? FileManager.default.removeItem(at: stage) }
+      try FileManager.default.copyItem(at: source, to: stage)
+      try ModelBundles.validate([name]) { _ in stage }
+      guard try ModelBundles.sha256(source) == ModelBundles.sha256(stage) else {
+        throw BundleFailure("Copy verification failed.")
+      }
+      try Task.checkCancellation()
+      try FileManager.default.moveItem(at: stage, to: library.appendingPathComponent(name))
+      return "Imported \(name)"
     }
   }
-}
 
-private func digest(_ url: URL) throws -> SHA256.Digest {
-  let handle = try FileHandle(forReadingFrom: url)
-  defer { try? handle.close() }
-  var hash = SHA256()
-  while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
-  return hash.finalize()
+  func importBundle(_ source: URL) {
+    performTransfer { library, report in
+      let access = source.startAccessingSecurityScopedResource()
+      defer { if access { source.stopAccessingSecurityScopedResource() } }
+      let sourcePath = source.resolvingSymlinksInPath().path
+      let libraryPath = library.resolvingSymlinksInPath().path
+      guard sourcePath != libraryPath, !libraryPath.hasPrefix(sourcePath + "/") else {
+        throw BundleFailure("Choose a source folder that does not contain the library.")
+      }
+      let paths = try ModelBundles.importedFiles(source)
+      try ModelBundles.validate(paths) { source.appendingPathComponent($0) }
+      try await ModelBundles.withStage(library: library, name: source.lastPathComponent) { stage in
+        for (index, path) in paths.enumerated() {
+          try Task.checkCancellation()
+          report("Copying \(index + 1)/\(paths.count): \(path)")
+          let input = source.appendingPathComponent(path)
+          let output = stage.appendingPathComponent(path)
+          try FileManager.default.createDirectory(
+            at: output.deletingLastPathComponent(), withIntermediateDirectories: true)
+          try FileManager.default.copyItem(at: input, to: output)
+          guard try ModelBundles.sha256(input) == ModelBundles.sha256(output) else {
+            throw BundleFailure("Copy verification failed: \(path)")
+          }
+        }
+        try ModelBundles.validate(paths) { stage.appendingPathComponent($0) }
+      }
+      return "Imported bundle \(source.lastPathComponent)"
+    }
+  }
+
+  func download(client: HubClient, snapshot: HubSnapshot, files: [HubFile], name: String) {
+    performTransfer { library, report in
+      try await ModelBundles.withStage(library: library, name: name, resume: true) { stage in
+        for (index, file) in files.enumerated() {
+          try Task.checkCancellation()
+          report("Downloading \(index + 1)/\(files.count): \(file.id)")
+          try await client.download(
+            file, revision: snapshot.sha, destination: stage.appendingPathComponent(file.id))
+        }
+        let paths = files.map(\.id)
+        guard Set(try ModelBundles.importedFiles(stage)) == Set(paths) else {
+          throw BundleFailure("Unexpected files in the download staging folder.")
+        }
+        try ModelBundles.validate(paths) { stage.appendingPathComponent($0) }
+      }
+      return "Downloaded bundle \(name)"
+    }
+  }
+
+  private func performTransfer(
+    _ work: @escaping @Sendable (URL, @escaping @Sendable (String) -> Void) async throws -> String
+  ) {
+    guard let folder, !busy else { return }
+    busy = true
+    transferring = true
+    status = "Preparing transfer…"
+    let report: @Sendable (String) -> Void = { [weak self] message in
+      Task { @MainActor in
+        if self?.transferring == true { self?.status = message }
+      }
+    }
+    let operation = Task.detached {
+      let access = folder.startAccessingSecurityScopedResource()
+      defer { if access { folder.stopAccessingSecurityScopedResource() } }
+      return try await work(folder, report)
+    }
+    transfer = operation
+    Task {
+      let result = await operation.result
+      transfer = nil
+      transferring = false
+      busy = false
+      switch result {
+      case .success(let message): refresh(completion: message)
+      case .failure(let error):
+        status =
+          error is CancellationError || (error as? URLError)?.code == .cancelled
+          ? "Transfer canceled." : error.localizedDescription
+      }
+    }
+  }
 }
 
 struct RemoteModel: Decodable, Identifiable {
@@ -265,8 +327,14 @@ final class Companion: ObservableObject {
 }
 
 final class ViewState: ObservableObject {
-  @Published var chooseFolder = false
-  @Published var chooseFile = false
+  enum Picker { case library, weight, bundle }
+  @Published var picker = Picker.library
+  @Published var picking = false
+  @Published var downloading = false
+  func pick(_ purpose: Picker) {
+    picker = purpose
+    picking = true
+  }
   @Published var query = ""
 }
 
@@ -282,10 +350,20 @@ struct MainView: View {
             Label("Shared model library", systemImage: "externaldrive.connected.to.line.below")
               .font(.headline)
             Text(library.status).foregroundStyle(.secondary)
-            Button("Choose folder", systemImage: "folder") { viewState.chooseFolder = true }
-            Button("Import weight file", systemImage: "square.and.arrow.down") {
-              viewState.chooseFile = true
+            Button("Choose library folder", systemImage: "folder") { viewState.pick(.library) }
+              .disabled(library.busy)
+            Button("Import GGUF file", systemImage: "doc.badge.plus") { viewState.pick(.weight) }
+              .disabled(library.folder == nil || library.busy)
+            Button("Import bundle folder", systemImage: "folder.badge.plus") {
+              viewState.pick(.bundle)
+            }
+            .disabled(library.folder == nil || library.busy)
+            Button("Download from Hugging Face", systemImage: "arrow.down.circle") {
+              viewState.downloading = true
             }.disabled(library.folder == nil || library.busy)
+            if library.transferring {
+              Button("Cancel transfer", role: .cancel) { library.cancelTransfer() }
+            }
             Button("Refresh", systemImage: "arrow.clockwise") { library.refresh() }.disabled(
               library.folder == nil || library.busy)
           }
@@ -317,21 +395,21 @@ struct MainView: View {
               .regularMaterial, in: RoundedRectangle(cornerRadius: 12))
           }
         }
-        .fileImporter(isPresented: $viewState.chooseFolder, allowedContentTypes: [.folder]) {
-          result in
-          if case .success(let url) = result {
-            library.choose(url)
-          } else if case .failure(let error) = result {
-            library.status = error.localizedDescription
+        .fileImporter(
+          isPresented: $viewState.picking,
+          allowedContentTypes: viewState.picker == .weight ? [.item] : [.folder]
+        ) { result in
+          switch result {
+          case .success(let url):
+            switch viewState.picker {
+            case .library: library.choose(url)
+            case .weight: library.importFile(url)
+            case .bundle: library.importBundle(url)
+            }
+          case .failure(let error): library.status = error.localizedDescription
           }
         }
-        .fileImporter(isPresented: $viewState.chooseFile, allowedContentTypes: [.item]) { result in
-          if case .success(let url) = result {
-            library.importFile(url)
-          } else if case .failure(let error) = result {
-            library.status = error.localizedDescription
-          }
-        }
+        .sheet(isPresented: $viewState.downloading) { HubDownloadView(library: library) }
       }.tabItem { Label("Models", systemImage: "cube.box") }
       NavigationStack {
         Form {
