@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="Universal Models Adapter logo">
+ <defs><linearGradient id="bg" x2="1" y2="1"><stop stop-color="#152b38"/><stop offset="1" stop-color="#09171f"/></linearGradient><linearGradient id="mark" x2="1" y2="1"><stop stop-color="#b3f6e0"/><stop offset="1" stop-color="#42c8a7"/></linearGradient></defs>
+ <rect x="0" y="0" width="1024" height="1024" rx="224" fill="url(#bg)"/>
+ <g fill="none" stroke="#78dbc4" stroke-width="28" stroke-linecap="round" stroke-linejoin="round"><path d="M512 305 V203 M680 405 L795 340 M680 619 L795 684 M512 719 V821 M344 619 L229 684 M344 405 L229 340"/></g>
+ <g fill="#98e8d4"><circle cx="512" cy="190" r="40"/><circle cx="811" cy="331" r="40"/><circle cx="811" cy="693" r="40"/><circle cx="512" cy="834" r="40"/><circle cx="213" cy="693" r="40"/><circle cx="213" cy="331" r="40"/></g>
+ <path d="M512 292 L694 397 V627 L512 732 L330 627 V397 Z" fill="url(#mark)"/><path d="M512 292 L694 397 L512 503 L330 397 Z" fill="#c7f8e9"/><path d="M512 503 V732 L330 627 V397 Z" fill="#4cbf9d"/><path d="M512 503 L694 397 V627 L512 732 Z" fill="#77ddc0"/>
+ <path d="M512 503 V732 M330 397 L512 503 L694 397" fill="none" stroke="#122d34" stroke-opacity=".46" stroke-width="12" stroke-linejoin="round"/>
+</svg>

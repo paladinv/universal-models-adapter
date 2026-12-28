@@ -1,0 +1,36 @@
+[package]
+name = "universal-models-adapter"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "uma_core"
+path = "src/lib.rs"
+
+[[bin]]
+name = "uma"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[features]
+default = []
+desktop = ["dep:tauri", "dep:tauri-plugin-dialog", "dep:tauri-build"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+hex = "0.4"
+walkdir = "2"
+same-file = "1"
+libc = "0.2"
+ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
+url = "2"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
+tauri = { version = "2.9.3", optional = true }
+tauri-plugin-dialog = { version = "2.0.0", optional = true }
+
+[build-dependencies]
+tauri-build = { version = "2", optional = true }

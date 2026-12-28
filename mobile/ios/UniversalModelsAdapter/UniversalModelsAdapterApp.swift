@@ -1,0 +1,379 @@
+import CryptoKit
+import Security
+import SwiftUI
+import UniformTypeIdentifiers
+
+@main
+struct UniversalModelsAdapterApp: App {
+  var body: some Scene { WindowGroup { MainView() } }
+}
+
+struct LocalModel: Identifiable {
+  let url: URL
+  let bytes: Int64
+  var id: URL { url }
+  var name: String { url.lastPathComponent }
+  var format: String { url.pathExtension.lowercased() == "gguf" ? "GGUF" : "SafeTensors / MLX" }
+}
+
+@MainActor
+final class Library: ObservableObject {
+  @Published var folder: URL?
+  @Published var models: [LocalModel] = []
+  @Published var status = "Select a folder in Files to begin."
+  @Published var busy = false
+  private let bookmarkKey = "uma.library.bookmark"
+
+  init() {
+    if let data = UserDefaults.standard.data(forKey: bookmarkKey) {
+      var stale = false
+      if let url = try? URL(
+        resolvingBookmarkData: data, options: [.withoutUI], relativeTo: nil,
+        bookmarkDataIsStale: &stale), !stale
+      {
+        folder = url
+        refresh()
+      } else {
+        status = "Choose your library folder again to restore access."
+      }
+    }
+  }
+  func choose(_ url: URL) {
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+    do {
+      let data = try url.bookmarkData(
+        options: .minimalBookmark, includingResourceValuesForKeys: nil, relativeTo: nil)
+      UserDefaults.standard.set(data, forKey: bookmarkKey)
+      folder = url
+      refresh()
+    } catch { status = error.localizedDescription }
+  }
+  func refresh() {
+    guard let folder else { return }
+    busy = true
+    Task {
+      let result = await Task.detached { () -> Result<[LocalModel], Error> in
+        let accessing = folder.startAccessingSecurityScopedResource()
+        defer { if accessing { folder.stopAccessingSecurityScopedResource() } }
+        do {
+          let keys: [URLResourceKey] = [.isRegularFileKey, .fileSizeKey]
+          guard
+            let files = FileManager.default.enumerator(
+              at: folder, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
+          else { throw CocoaError(.fileReadNoPermission) }
+          var list: [LocalModel] = []
+          for case let url as URL in files
+          where ["gguf", "safetensors"].contains(url.pathExtension.lowercased()) {
+            let values = try url.resourceValues(forKeys: Set(keys))
+            if values.isRegularFile == true {
+              list.append(LocalModel(url: url, bytes: Int64(values.fileSize ?? 0)))
+            }
+          }
+          return .success(
+            list.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending })
+        } catch { return .failure(error) }
+      }.value
+      switch result {
+      case .success(let found):
+        models = found
+        status = "\(found.count) model weight files"
+      case .failure(let error):
+        status = error.localizedDescription
+        models = []
+      }
+      busy = false
+    }
+  }
+  func importFile(_ source: URL) {
+    guard let folder else {
+      status = "Select a library folder first."
+      return
+    }
+    guard ["gguf", "safetensors"].contains(source.pathExtension.lowercased()) else {
+      status =
+        "Select a GGUF or SafeTensors weight file. Import complete checkpoint folders using Files."
+      return
+    }
+    busy = true
+    Task {
+      let result = await Task.detached { () -> String in
+        let a = source.startAccessingSecurityScopedResource()
+        let b = folder.startAccessingSecurityScopedResource()
+        defer {
+          if a { source.stopAccessingSecurityScopedResource() }
+          if b { folder.stopAccessingSecurityScopedResource() }
+        }
+        let target = folder.appendingPathComponent(source.lastPathComponent)
+        let stage = folder.appendingPathComponent(".uma-\(UUID().uuidString)")
+        do {
+          if FileManager.default.fileExists(atPath: target.path) {
+            throw CocoaError(.fileWriteFileExists)
+          }
+          try FileManager.default.copyItem(at: source, to: stage)
+          guard try digest(source) == digest(stage) else { throw CocoaError(.fileReadCorruptFile) }
+          try FileManager.default.moveItem(at: stage, to: target)
+          return "Imported and verified \(source.lastPathComponent)"
+        } catch {
+          try? FileManager.default.removeItem(at: stage)
+          return error.localizedDescription
+        }
+      }.value
+      busy = false
+      refresh()
+      status = result
+    }
+  }
+}
+
+private func digest(_ url: URL) throws -> SHA256.Digest {
+  let handle = try FileHandle(forReadingFrom: url)
+  defer { try? handle.close() }
+  var hash = SHA256()
+  while let data = try handle.read(upToCount: 1_048_576), !data.isEmpty { hash.update(data: data) }
+  return hash.finalize()
+}
+
+struct RemoteModel: Decodable, Identifiable {
+  let id: String
+  let name: String
+  let format: String
+  let bytes: Int64
+}
+struct RemoteJob: Decodable, Identifiable {
+  let id: String
+  let state: String
+  let model: RemoteModel
+}
+struct RemoteCatalog: Decodable {
+  let models: [RemoteModel]
+  let jobs: [RemoteJob]
+}
+struct PairResponse: Decodable { let token: String }
+
+final class CredentialVault {
+  private let service = "com.universalmodels.adapter.desktop"
+  func put(_ token: String, for endpoint: String) throws {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+      kSecAttrAccount as String: endpoint,
+    ]
+    SecItemDelete(query as CFDictionary)
+    var item = query
+    item[kSecValueData as String] = Data(token.utf8)
+    item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+    guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else {
+      throw CocoaError(.fileWriteNoPermission)
+    }
+  }
+  func token(for endpoint: String) -> String? {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+      kSecAttrAccount as String: endpoint, kSecReturnData as String: true,
+      kSecMatchLimit as String: kSecMatchLimitOne,
+    ]
+    var result: CFTypeRef?
+    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+      let data = result as? Data
+    else { return nil }
+    return String(data: data, encoding: .utf8)
+  }
+  func remove(_ endpoint: String) {
+    SecItemDelete(
+      [
+        kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+        kSecAttrAccount as String: endpoint,
+      ] as CFDictionary)
+  }
+}
+
+@MainActor
+final class Companion: ObservableObject {
+  @Published var endpoint = ""
+  @Published var code = ""
+  @Published var models: [RemoteModel] = []
+  @Published var jobs: [RemoteJob] = []
+  @Published var status = "Pair with the HTTPS address of your desktop on LAN or private VPN."
+  @Published var busy = false
+  private let vault = CredentialVault()
+  func request(path: String, body: [String: String]? = nil, authenticated: Bool = true) async throws
+    -> Data
+  {
+    guard let base = URL(string: endpoint), base.scheme == "https", base.host != nil,
+      base.user == nil, base.password == nil
+    else { throw URLError(.badURL) }
+    let url = base.appendingPathComponent(path)
+    var request = URLRequest(url: url, timeoutInterval: 20)
+    if let body {
+      request.httpMethod = "POST"
+      request.httpBody = try JSONSerialization.data(withJSONObject: body)
+      request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    }
+    if authenticated {
+      guard let token = vault.token(for: endpoint) else {
+        throw URLError(.userAuthenticationRequired)
+      }
+      request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+      throw URLError(.badServerResponse)
+    }
+    return data
+  }
+  func pair() {
+    work {
+      let data = try await self.request(
+        path: "v1/pair", body: ["code": self.code], authenticated: false)
+      let pair = try JSONDecoder().decode(PairResponse.self, from: data)
+      try self.vault.put(pair.token, for: self.endpoint)
+      self.code = ""
+      self.status = "Desktop paired"
+      try await self.load()
+    }
+  }
+  func load() async throws {
+    let data = try await request(path: "v1/catalog")
+    let catalog = try JSONDecoder().decode(RemoteCatalog.self, from: data)
+    models = catalog.models
+    jobs = catalog.jobs
+    status = "Connected to desktop"
+  }
+  func refresh() { work { try await self.load() } }
+  func action(_ job: RemoteJob, _ action: String) {
+    work {
+      _ = try await self.request(path: "v1/request", body: ["job": job.id, "action": action])
+      self.status = "Request sent. Confirm it on the desktop."
+    }
+  }
+  func unpair() {
+    work {
+      _ = try? await self.request(path: "v1/revoke", body: [:])
+      self.vault.remove(self.endpoint)
+      self.models = []
+      self.jobs = []
+      self.status = "Pairing removed"
+    }
+  }
+  private func work(_ operation: @escaping () async throws -> Void) {
+    busy = true
+    Task {
+      defer { busy = false }
+      do { try await operation() } catch { status = error.localizedDescription }
+    }
+  }
+}
+
+final class ViewState: ObservableObject {
+  @Published var chooseFolder = false
+  @Published var chooseFile = false
+  @Published var query = ""
+}
+
+struct MainView: View {
+  @StateObject private var library = Library()
+  @StateObject private var companion = Companion()
+  @StateObject private var viewState = ViewState()
+  var body: some View {
+    TabView {
+      NavigationStack {
+        List {
+          Section {
+            Label("Shared model library", systemImage: "externaldrive.connected.to.line.below")
+              .font(.headline)
+            Text(library.status).foregroundStyle(.secondary)
+            Button("Choose folder", systemImage: "folder") { viewState.chooseFolder = true }
+            Button("Import weight file", systemImage: "square.and.arrow.down") {
+              viewState.chooseFile = true
+            }.disabled(library.folder == nil || library.busy)
+            Button("Refresh", systemImage: "arrow.clockwise") { library.refresh() }.disabled(
+              library.folder == nil || library.busy)
+          }
+          Section("Model files") {
+            ForEach(
+              library.models.filter {
+                viewState.query.isEmpty || $0.name.localizedCaseInsensitiveContains(viewState.query)
+              }
+            ) { model in
+              VStack(alignment: .leading, spacing: 6) {
+                Text(model.name).font(.headline)
+                Text(
+                  "\(model.format) · \(ByteCountFormatter.string(fromByteCount:model.bytes,countStyle:.file))"
+                ).font(.caption).foregroundStyle(.secondary)
+                Text("Open from the selected folder using a compatible app's Files picker.").font(
+                  .caption
+                ).foregroundStyle(.secondary)
+              }
+            }
+            if library.models.isEmpty {
+              ContentUnavailableView(
+                "No model files", systemImage: "cube.transparent",
+                description: Text("Select a folder containing your models."))
+            }
+          }
+        }.navigationTitle("Models").searchable(text: $viewState.query).overlay {
+          if library.busy {
+            ProgressView().padding().background(
+              .regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+          }
+        }
+        .fileImporter(isPresented: $viewState.chooseFolder, allowedContentTypes: [.folder]) {
+          result in
+          if case .success(let url) = result {
+            library.choose(url)
+          } else if case .failure(let error) = result {
+            library.status = error.localizedDescription
+          }
+        }
+        .fileImporter(isPresented: $viewState.chooseFile, allowedContentTypes: [.item]) { result in
+          if case .success(let url) = result {
+            library.importFile(url)
+          } else if case .failure(let error) = result {
+            library.status = error.localizedDescription
+          }
+        }
+      }.tabItem { Label("Models", systemImage: "cube.box") }
+      NavigationStack {
+        Form {
+          Section("Desktop connection") {
+            TextField("https://desktop:8443", text: $companion.endpoint).keyboardType(.URL)
+              .textInputAutocapitalization(.never).autocorrectionDisabled()
+            SecureField("Pairing code", text: $companion.code)
+            Button("Pair desktop") { companion.pair() }.disabled(
+              companion.busy || companion.code.isEmpty)
+            Button("Refresh library") { companion.refresh() }.disabled(companion.busy)
+            Button("Remove pairing", role: .destructive) { companion.unpair() }
+            Text(companion.status).font(.caption).foregroundStyle(.secondary)
+          }
+          Section("Desktop models") {
+            ForEach(companion.models) { model in
+              VStack(alignment: .leading) {
+                Text(model.name)
+                Text(ByteCountFormatter.string(fromByteCount: model.bytes, countStyle: .file)).font(
+                  .caption
+                ).foregroundStyle(.secondary)
+              }
+            }
+          }
+          Section("Migration jobs") {
+            ForEach(companion.jobs) { job in
+              VStack(alignment: .leading) {
+                Text(job.model.name)
+                Text(job.state.replacingOccurrences(of: "_", with: " ")).foregroundStyle(.secondary)
+                if ["preview", "applying"].contains(job.state) {
+                  Button("Request migration") { companion.action(job, "apply") }
+                }
+                if job.state == "awaiting_verification" {
+                  Button("Request verified cleanup") { companion.action(job, "finalize") }
+                }
+                if ["preview", "applying", "awaiting_verification"].contains(job.state) {
+                  Button("Request undo") { companion.action(job, "rollback") }
+                }
+              }
+            }
+          }
+        }.navigationTitle("Desktop")
+      }.tabItem { Label("Desktop", systemImage: "desktopcomputer") }
+    }
+  }
+}

@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Universal Models Adapter</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <aside>
+        <div class="brand">
+          <img src="logo.svg" alt="" />
+          <div>Universal<span>Models Adapter</span></div>
+        </div>
+        <nav aria-label="Main navigation">
+          <button class="active" data-page="overview">
+            <span aria-hidden="true">◈</span> Overview</button
+          ><button data-page="library">
+            <span aria-hidden="true">▤</span> Models</button
+          ><button data-page="engines">
+            <span aria-hidden="true">◉</span> AI applications</button
+          ><button data-page="jobs">
+            <span aria-hidden="true">↻</span> Migration history</button
+          ><button data-page="settings">
+            <span aria-hidden="true">⚙</span> Settings
+          </button>
+        </nav>
+        <div class="sidebar-foot">
+          <div class="status-dot"></div>
+          Local library<br /><small id="sidebar-path"
+            >Choose a folder to start</small
+          >
+        </div>
+      </aside>
+      <main>
+        <header>
+          <div>
+            <h1 id="heading">Overview</h1>
+            <p id="description">
+              View your library, storage, and migration activity.
+            </p>
+          </div>
+          <button id="scan-button" class="primary">＋ Scan folder</button>
+        </header>
+        <div id="notice" role="status" aria-live="polite" hidden></div>
+        <section id="content" aria-label="Workspace"></section>
+        <footer>
+          Models are stored on your device. Migration keeps recoverable
+          originals until verification.
+        </footer>
+      </main>
+    </div>
+    <dialog id="dialog">
+      <div id="dialog-content"></div>
+      <div class="dialog-actions">
+        <button id="cancel-dialog" class="secondary">Close</button
+        ><button id="confirm-dialog" class="primary">Continue</button>
+      </div>
+    </dialog>
+    <script src="app.js"></script>
+  </body>
+</html>

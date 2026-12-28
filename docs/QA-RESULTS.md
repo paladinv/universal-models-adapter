@@ -1,0 +1,46 @@
+# Verification results
+
+The [functional QA specification](QA.md) is the release test matrix. The following results cover this workspace build. Most filesystem fixtures use synthetic model headers and weight bytes. The separate real-engine workflow uses a public GGUF model and two pinned inference engines.
+
+| Evidence | Result |
+| --- | --- |
+| macOS desktop | Rust/Tauri compiled and produced the local Apple Silicon `.app` bundle. Its Info.plist and bundled privacy manifest passed `plutil` validation. The interactive native launch check timed out. A separate Chromium test exercised the actual frontend with controlled IPC responses, including onboarding, discovery, preview, verification gating, cleanup, undo, and settings. |
+| iOS 17+ source target | Unsigned iOS Simulator build succeeded with the workspace-scoped script. The built app contains `PrivacyInfo.xcprivacy` and the app icon. Real-device file provider, pairing, and store validation remain open. |
+| Model identity and allocation (Q03–Q06) | Workspace fixtures verified read-only discovery, identical hashes, distinct same-name files, and real hard-link identity. Two physically allocated test files totaled 2,105,344 bytes before consolidation. The shared inode occupied 1,052,672 bytes afterward, with four references. |
+| Checkpoint handling (Q11, Q12, Q15, Q24) | Fixture checks passed for split GGUF, sharded SafeTensors/MLX, missing shards, truncated headers, Hugging Face snapshot links and rejection of links outside the selected folder. No inference result is recorded. |
+| Recovery and references (Q18, Q20, Q25, Q26, Q29) | Fixture checks passed for source mutation, interrupted link replacement, rollback, restoration after cleanup, collision preservation, detached references, and repair of a missing managed link. |
+| Hugging Face selection (Q16) | Exact variant selection and complete checkpoint filtering passed against metadata fixtures. A live public download resolved and verified the immutable GGUF revision used by Q09. Gated login and interrupted transfer remain open. |
+| HTTPS pairing (Q41–Q44, Q48) | A real loopback TLS test passed with an ephemeral CA. It verified unauthenticated rejection, a one-time pairing code, authorized catalog access, duplicate request suppression, desktop approval gating, and revocation. Physical phones on LAN and VPN still need coverage. |
+| Windows | Build script and desktop sources are present. This Mac has no Windows host or WebView2 environment for an executable build or NTFS acceptance run. |
+| Android | Gradle 8.13 built a debug APK for Android API 26+ using SDK Platform 35 and Build Tools 35. APK manifest and debug signature were verified. A real-device run remains open. |
+| Real shared GGUF inference (Q09) | llama.cpp `b13759` and KoboldCpp `v1.127.1` both generated text from one 19,077,344-byte GGUF payload through different hard-linked engine paths. The test confirmed file identity, released the two original copies after inference, and verified the surviving payload hashes. [Verified model revision](https://huggingface.co/ggml-org/tiny-llamas/tree/99dd1a73db5a37100bd4ae633f4cfce6560e1567), [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases/tag/b13759), [KoboldCpp release](https://github.com/LostRuins/koboldcpp/releases/tag/v1.127.1) |
+| Other engine acceptance (Q07–Q08, Q10–Q14) | LM Studio, vLLM, Transformers, MLX-LM and Ollama require additional real-engine runs. The installed Ollama process crashed during startup in this environment. |
+
+Run the checks with project-local output paths:
+
+```sh
+./scripts/test-workflows.sh
+./scripts/build-macos.sh
+./scripts/build-ios.sh
+```
+
+To run the separate loopback TLS test on a host that permits local listeners and has OpenSSL, use:
+
+```sh
+mkdir -p .build/tmp .build/cargo .build/rust
+CARGO_HOME="$PWD/.build/cargo" CARGO_TARGET_DIR="$PWD/.build/rust" TMPDIR="$PWD/.build/tmp" \
+  cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml --test workflows \
+  companion_tls_pairing_request_and_revocation -- --ignored --nocapture
+```
+
+The browser GUI test is `qa/desktop-ui.mjs`. With Playwright and Chromium installed, provide `PLAYWRIGHT_MODULE` if Playwright is outside the project and run the script with Node.js. The screenshot directory is `.build/output/playwright`.
+
+The real-engine test is `real_engines_generate_from_shared_download` in `desktop/src-tauri/tests/workflows.rs`. Set `UMA_LLAMA_COMPLETION` and `UMA_KOBOLDCPP` to trusted engine executables, and run it with the same workspace-scoped Cargo settings as the TLS test. It requires access to Hugging Face and uses a disposable workspace library.
+
+## Release work still open
+
+- Run the full real-engine matrix including engine upgrades, model garbage collection, Windows filesystem edge cases, pinned releases and actual inference. Treat compatibility labels as candidates until that evidence exists.
+- Build and exercise the Windows app. Verify iOS and Android shared folder access, cold start, permission revocation, and multi-gigabyte behavior on actual devices.
+- Verify desktop pairing over a real private VPN and LAN. The first implementation uses manual HTTPS endpoint entry and existing migration jobs. Discovered hosts, new remote import/scan jobs, and persistent desktop pairing are later work.
+- Mobile download management, complete-bundle import workflows inside the apps, and copy fallback are incomplete. Users can arrange complete bundles through their platform’s file manager.
+- Catalog cleanup and uninstall workflows, migration cancellation after staging starts, and signing/notarization/store release remain open. Exact engine versions, installers, and privacy reports are release gates.
