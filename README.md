@@ -55,3 +55,9 @@ The Apple builds include `PrivacyInfo.xcprivacy` manifests. The iOS manifest dec
 - [39 use cases and 48 functional QA scenarios](docs/QA.md)
 - [Verification results, coverage and environment blockers](docs/QA-RESULTS.md)
 - `./scripts/test-workflows.sh` exercises real files, hard-link identity, migrations, recovery, and format validation in isolated workspace fixtures.
+
+## License
+
+Project code and original assets are available under the [MIT and No Claude License](LICENSE). This is a custom license based on MIT, with an additional condition on supplying the project to Anthropic’s Claude models or using it for their training, fine-tuning, or evaluation.
+
+Third-party dependencies retain their own licenses. The included Gradle wrapper carries its Apache 2.0 license in `META-INF/LICENSE`.
