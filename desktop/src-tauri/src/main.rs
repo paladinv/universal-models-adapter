@@ -2,6 +2,7 @@
 use std::path::PathBuf;
 use std::{collections::BTreeMap, sync::Mutex};
 use tauri::State;
+use uma_core::guided::{DuplicateScan, ModelCopy, ScanFolder};
 use uma_core::{Bundle, Catalog, Engine, Format, Migration, Scan};
 struct Jobs(Mutex<()>);
 struct Remote(Mutex<Option<uma_core::companion::Companion>>);
@@ -29,10 +30,35 @@ async fn library_catalog(library: PathBuf) -> Result<Catalog, String> {
         .map_err(error)?
 }
 #[tauri::command]
-async fn preview_migration(library: PathBuf, model: Bundle) -> Result<Migration, String> {
-    tauri::async_runtime::spawn_blocking(move || uma_core::preview(&library, &model).map_err(error))
-        .await
-        .map_err(error)?
+async fn scan_duplicates(
+    library: PathBuf,
+    folders: Vec<ScanFolder>,
+) -> Result<DuplicateScan, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::guided::find_duplicates(&library, &folders).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn preview_migration(library: PathBuf, copies: Vec<ModelCopy>) -> Result<Migration, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::guided::preview_copies(&library, copies).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn record_verification(
+    library: PathBuf,
+    id: String,
+    confirmed: Vec<usize>,
+) -> Result<Migration, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::guided::record_verification(&library, &id, &confirmed).map_err(error)
+    })
+    .await
+    .map_err(error)?
 }
 #[tauri::command]
 async fn execute_job(
@@ -164,10 +190,30 @@ async fn attachment_action(
     .map_err(error)?
 }
 #[tauri::command]
-async fn check_health(library: PathBuf) -> Result<Vec<uma_core::Health>, String> {
-    tauri::async_runtime::spawn_blocking(move || uma_core::inspect_health(&library).map_err(error))
-        .await
-        .map_err(error)?
+async fn check_health(
+    library: PathBuf,
+    model_id: Option<String>,
+) -> Result<Vec<uma_core::Health>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        match model_id {
+            Some(id) => uma_core::inspect_model_health(&library, &id).map(|model| vec![model]),
+            None => uma_core::inspect_health(&library),
+        }
+        .map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn repair_reference(
+    library: PathBuf,
+    repair: uma_core::ReferenceRepair,
+) -> Result<uma_core::Health, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::repair_reference(&library, &repair).map_err(error)
+    })
+    .await
+    .map_err(error)?
 }
 #[tauri::command]
 async fn hf_list(
@@ -196,6 +242,26 @@ async fn hf_download(
     .map_err(error)?
 }
 #[tauri::command]
+async fn hf_download_jobs(
+    library: PathBuf,
+) -> Result<Vec<uma_core::download::DownloadJob>, String> {
+    tauri::async_runtime::spawn_blocking(move || uma_core::download::jobs(&library).map_err(error))
+        .await
+        .map_err(error)?
+}
+#[tauri::command]
+async fn hf_retry_download(
+    library: PathBuf,
+    id: String,
+    token: String,
+) -> Result<Vec<Bundle>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::download::retry(&library, &id, &token).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
 fn hf_selection(
     repository: uma_core::download::Repository,
     filename: String,
@@ -212,7 +278,9 @@ fn main() {
             detect_engines,
             model_compatibility,
             library_catalog,
+            scan_duplicates,
             preview_migration,
+            record_verification,
             execute_job,
             start_companion,
             companion_status,
@@ -221,8 +289,11 @@ fn main() {
             preview_attachment,
             attachment_action,
             check_health,
+            repair_reference,
             hf_list,
             hf_download,
+            hf_download_jobs,
+            hf_retry_download,
             hf_selection
         ])
         .run(tauri::generate_context!())

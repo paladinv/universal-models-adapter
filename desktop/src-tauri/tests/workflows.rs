@@ -4,6 +4,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
 };
+use uma_core::guided::{find_duplicates, preview_copies, record_verification, ScanFolder};
 use uma_core::{apply, catalog, finalize, hash_file, preview, rollback, scan, Format};
 struct Fixture(PathBuf);
 impl Fixture {
@@ -92,6 +93,75 @@ fn guided_migration_preserves_source_and_releases_only_verified_duplicates() {
         );
     }
 }
+#[test]
+fn desktop_duplicate_scan_groups_renamed_files_and_gates_cleanup_per_app() {
+    let fixture = Fixture::new();
+    let library = fixture.dir("library");
+    let first = fixture.dir("lmstudio").join("original.gguf");
+    let second = fixture.dir("ollama").join("sha256-renamed");
+    let unrelated = fixture.dir("other").join("original.gguf");
+    gguf(&first, 42);
+    gguf(&second, 42);
+    gguf(&unrelated, 43);
+    let folders = [
+        ScanFolder {
+            path: first.parent().unwrap().to_owned(),
+            app: "LM Studio".into(),
+        },
+        ScanFolder {
+            path: second.parent().unwrap().to_owned(),
+            app: "Ollama".into(),
+        },
+        ScanFolder {
+            path: unrelated.parent().unwrap().to_owned(),
+            app: "Other".into(),
+        },
+    ];
+    let mut results = find_duplicates(&library, &folders).unwrap();
+    assert_eq!(results.groups.len(), 1);
+    let group = results.groups.pop().unwrap();
+    assert_eq!(group.copies.len(), 2);
+    assert!(group.estimated_recovery > 0);
+    let job = preview_copies(&library, group.copies).unwrap();
+    assert_eq!(job.temporary_bytes, fs::metadata(&first).unwrap().len());
+    assert_eq!(job.verification.len(), 2);
+    assert!(!same_file::is_same_file(&first, &second).unwrap());
+    assert!(job.entries.iter().all(|entry| !entry.backup.exists()));
+
+    let job = apply(&library, &job.id).unwrap();
+    assert!(same_file::is_same_file(&first, &second).unwrap());
+    assert!(job.entries.iter().all(|entry| entry.backup.is_file()));
+    assert!(catalog(&library).unwrap().backup_bytes > 0);
+    assert!(find_duplicates(&library, &folders)
+        .unwrap()
+        .groups
+        .is_empty());
+
+    assert!(finalize(&library, &job.id).is_err());
+    record_verification(&library, &job.id, &[0]).unwrap();
+    assert!(finalize(&library, &job.id).is_err());
+    assert!(catalog(&library).unwrap().jobs[0].verification[0].confirmed);
+    assert!(job.entries.iter().all(|entry| entry.backup.is_file()));
+    record_verification(&library, &job.id, &[0, 1]).unwrap();
+    let job = finalize(&library, &job.id).unwrap();
+    assert!(job.entries.iter().all(|entry| !entry.backup.exists()));
+    assert_eq!(catalog(&library).unwrap().backup_bytes, 0);
+    let allocation = job.allocation.unwrap();
+    assert!(!allocation.unavailable);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            allocation.released_bytes - allocation.staged_bytes,
+            fs::metadata(&first).unwrap().blocks() * 512
+        );
+    }
+    assert!(allocation.released_bytes > allocation.staged_bytes);
+    assert_eq!(rollback(&library, &job.id).unwrap().state, "rolled_back");
+    assert!(!same_file::is_same_file(&first, &second).unwrap());
+    assert_eq!(hash_file(&first).unwrap(), hash_file(&second).unwrap());
+}
+
 #[test]
 fn exact_bytes_not_names_determine_dedup() {
     let f = Fixture::new();
@@ -238,7 +308,10 @@ fn crash_recovery_when_source_renamed_before_link() {
 
 #[test]
 fn attach_new_engine_folder_repair_and_detach() {
-    use uma_core::{apply_attachment, detach, inspect_health, plan_attachment};
+    use uma_core::{
+        apply_attachment, detach, inspect_health, plan_attachment, repair_reference,
+        ReferenceRepair,
+    };
     let f = Fixture::new();
     let source = f.dir("old-app").join("model.gguf");
     let target = f.dir("new-app");
@@ -253,9 +326,54 @@ fn attach_new_engine_folder_repair_and_detach() {
     let path = target.join("model.gguf");
     assert!(same_file::is_same_file(&source, &path).unwrap());
     assert!(inspect_health(&lib).unwrap()[0].healthy);
+    let shared_path = path.canonicalize().unwrap();
+    let migrated_path = source.canonicalize().unwrap();
     fs::remove_file(&path).unwrap();
-    assert!(!inspect_health(&lib).unwrap()[0].healthy);
-    apply_attachment(&lib, &attach.id).unwrap();
+    fs::remove_file(&source).unwrap();
+    let health = inspect_health(&lib).unwrap();
+    assert!(!health[0].healthy);
+    let report = serde_json::to_value(&health[0]).unwrap();
+    let broken = report["references"].as_array().unwrap();
+    assert_eq!(broken.len(), 2);
+    let repair_for = |kind, path: &Path| -> ReferenceRepair {
+        let issue = broken.iter().find(|issue| issue["kind"] == kind).unwrap();
+        assert_eq!(issue["path"], path.to_str().unwrap());
+        assert_eq!(issue["problem"], "missing");
+        serde_json::from_value(issue["repair"].clone()).unwrap()
+    };
+    let attachment_repair = repair_for("attachment", &shared_path);
+    let migration_repair = repair_for("migration", &migrated_path);
+    let updated = repair_reference(&lib, &attachment_repair).unwrap();
+    assert!(!updated.healthy);
+    assert!(path.exists());
+    assert!(!source.exists());
+
+    // A target may be replaced between the integrity check and clicking Repair.
+    gguf(&source, 99);
+    let existing = hash_file(&source).unwrap();
+    assert!(repair_reference(&lib, &migration_repair).is_err());
+    assert_eq!(hash_file(&source).unwrap(), existing);
+    let report = serde_json::to_value(&inspect_health(&lib).unwrap()[0]).unwrap();
+    assert_eq!(report["references"][0]["problem"], "occupied");
+    assert!(report["references"][0]["repair"].is_null());
+
+    fs::remove_file(&source).unwrap();
+    let destination = &job.entries[0].destination;
+    let held = destination.with_extension("held");
+    fs::rename(destination, &held).unwrap();
+    assert!(repair_reference(&lib, &migration_repair).is_err());
+    assert!(!source.exists());
+    let report = serde_json::to_value(&inspect_health(&lib).unwrap()[0]).unwrap();
+    let migrated_issue = report["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|issue| issue["kind"] == "migration")
+        .unwrap();
+    assert_eq!(migrated_issue["problem"], "shared_payload_unavailable");
+    assert!(migrated_issue["repair"].is_null());
+    fs::rename(held, destination).unwrap();
+    assert!(repair_reference(&lib, &migration_repair).unwrap().healthy);
     assert!(same_file::is_same_file(&source, &path).unwrap());
     detach(&lib, &attach.id).unwrap();
     assert!(!path.exists());
@@ -474,7 +592,7 @@ fn completed_migration_can_restore_independent_copy() {
 }
 
 #[test]
-#[ignore = "Requires network access and official llama.cpp and KoboldCpp binaries"]
+#[ignore = "Requires an optional local GGUF fixture or network access, plus llama.cpp and KoboldCpp binaries"]
 fn real_engines_generate_from_shared_download() {
     use std::process::Command;
     use uma_core::download::{download, list};
@@ -491,22 +609,46 @@ fn real_engines_generate_from_shared_download() {
     let kobold_root = fixture.dir("kobold");
     let repo = "ggml-org/tiny-llamas";
     let name = "stories15M-q4_0.gguf";
-    let revision = list(repo, "main", "").unwrap().revision;
-    let mut downloaded = download(&library, repo, &revision, name, "").unwrap();
-    assert_eq!(downloaded.len(), 1);
-    let model = downloaded.pop().unwrap();
-    let shared = model.root.join(&model.files[0].path);
     let llama_path = llama_root.join(name);
     let kobold_path = kobold_root.join(name);
-    fs::copy(&shared, &llama_path).unwrap();
-    fs::copy(&shared, &kobold_path).unwrap();
-    let jobs = [&llama_root, &kobold_root].map(|root| {
-        let scanned = scan(root).unwrap().models.pop().unwrap();
-        let job = preview(&library, &scanned).unwrap();
-        apply(&library, &job.id).unwrap()
-    });
-    assert!(same_file::is_same_file(&shared, &llama_path).unwrap());
-    assert!(same_file::is_same_file(&shared, &kobold_path).unwrap());
+    let (source, revision) = if let Some(path) = std::env::var_os("UMA_GGUF_FIXTURE") {
+        (PathBuf::from(path), "local test fixture".to_owned())
+    } else {
+        let revision = list(repo, "main", "").unwrap().revision;
+        let model = download(&library, repo, &revision, name, "")
+            .unwrap()
+            .pop()
+            .unwrap();
+        (model.root.join(&model.files[0].path), revision)
+    };
+    // Stream independent copies so filesystem clones cannot skew allocation assertions.
+    for path in [&llama_path, &kobold_path] {
+        std::io::copy(
+            &mut fs::File::open(&source).unwrap(),
+            &mut fs::File::create(path).unwrap(),
+        )
+        .unwrap();
+    }
+    let results = find_duplicates(
+        &library,
+        &[
+            ScanFolder {
+                path: llama_root,
+                app: "llama.cpp".into(),
+            },
+            ScanFolder {
+                path: kobold_root,
+                app: "KoboldCpp".into(),
+            },
+        ],
+    )
+    .unwrap();
+    assert_eq!(results.groups.len(), 1);
+    let job = preview_copies(&library, results.groups.into_iter().next().unwrap().copies).unwrap();
+    let job = apply(&library, &job.id).unwrap();
+    let shared = &job.entries[0].destination;
+    assert!(same_file::is_same_file(shared, &llama_path).unwrap());
+    assert!(same_file::is_same_file(shared, &kobold_path).unwrap());
 
     let prompt = "Once upon a time, a rabbit";
     let llama_result = Command::new(&llama)
@@ -516,6 +658,10 @@ fn real_engines_generate_from_shared_download() {
         .args([
             "-ngl",
             "0",
+            "--device",
+            "none",
+            "--fit",
+            "off",
             "-c",
             "256",
             "-n",
@@ -563,9 +709,14 @@ fn real_engines_generate_from_shared_download() {
         "KoboldCpp returned no generated text"
     );
 
-    for job in jobs {
-        finalize(&library, &job.id).unwrap();
-    }
+    record_verification(&library, &job.id, &[0, 1]).unwrap();
+    let job = finalize(&library, &job.id).unwrap();
+    let allocation = job.allocation.unwrap();
+    assert!(allocation.released_bytes > allocation.staged_bytes);
+    println!(
+        "Net model-file allocation recovered: {} bytes",
+        allocation.released_bytes - allocation.staged_bytes
+    );
     assert_eq!(
         hash_file(&llama_path).unwrap(),
         hash_file(&kobold_path).unwrap()
@@ -573,7 +724,7 @@ fn real_engines_generate_from_shared_download() {
     let short_sample = |text: &str| text.trim().chars().take(100).collect::<String>();
     println!(
         "GGUF revision {revision}, weights {} bytes, one shared file",
-        model.bytes
+        job.model.bytes
     );
     println!(
         "llama.cpp: {:?}; KoboldCpp: {:?}",

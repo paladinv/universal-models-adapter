@@ -8,6 +8,11 @@ const state = {
   library: localStorage.getItem("uma.library") || "",
   scan: [],
   warnings: [],
+  duplicates: null,
+  scanApp: "",
+  downloads: null,
+  downloading: false,
+
   catalog: { models: [], jobs: [], attachments: [] },
   engines: [],
   busy: false,
@@ -35,6 +40,14 @@ const badge = (text, cls = "") =>
 const titles = {
   overview: ["Overview", "View your library, storage, and migration activity."],
   library: ["Models", "Discover, inspect and consolidate your AI models."],
+  duplicates: [
+    "Duplicate models",
+    "Compare byte-identical copies and preview how much space you can recover.",
+  ],
+  activity: [
+    "Downloads & Activity",
+    "Track model downloads and pick up interrupted transfers.",
+  ],
   engines: [
     "AI applications",
     "Check applications and candidate model formats.",
@@ -84,19 +97,33 @@ async function chooseLibrary() {
     notice("Stop the desktop companion before changing libraries.", true);
     return;
   }
+  if (state.downloading) {
+    notice("Wait for the active download before changing libraries.", true);
+    return;
+  }
   const folder = await pick("Choose the central model library");
   if (!folder) return;
+  if (state.library !== folder) {
+    state.duplicates = null;
+    state.downloads = null;
+  }
   state.library = folder;
   localStorage.setItem("uma.library", folder);
   await refresh();
-  notice("Central library selected. Scan a model folder to get started.");
+  if (state.page === "activity") {
+    await refreshDownloads();
+    scheduleDownloadPolling();
+  } else {
+    notice("Central library selected. Scan a model folder to get started.");
+  }
 }
-async function scanFolder(root) {
+async function scanFolder(root, app = "") {
   const folder = root || (await pick("Choose a folder containing AI models"));
   if (!folder) return;
   notice("Scanning model files. Large model hashes may take several minutes.");
   const result = await invoke("scan_models", { path: folder });
   state.scan = result.models;
+  state.scanApp = app;
   state.warnings = result.warnings;
   state.page = "library";
   notice(
@@ -107,6 +134,7 @@ function modal(markup, confirm, action) {
   $("#dialog-content").innerHTML = markup;
   $("#confirm-dialog").textContent = confirm;
   $("#confirm-dialog").hidden = !action;
+  $("#confirm-dialog").disabled = false;
   $("#confirm-dialog").onclick = () => {
     $("#dialog").close();
     if (action) run(action);
@@ -119,24 +147,154 @@ const empty = (title, body, action = "") =>
 const button = (id, text, cls = "secondary") =>
   `<button type="button" id="${id}" class="${cls}">${esc(text)}</button>`;
 function overview() {
-  const stored = state.catalog.models.reduce((a, b) => a + b.bytes, 0);
-  const pending = state.catalog.jobs.filter(
-    (j) => !["complete", "rolled_back"].includes(j.state),
+  const stored = state.catalog.models.reduce(
+    (sum, model) => sum + model.bytes,
+    0,
   );
-  return `<div class="metrics"><article class="card"><div class="label">Managed models <span>▤</span></div><div class="metric">${state.catalog.models.length}</div><small>In your shared library</small></article><article class="card"><div class="label">Model payloads <span>◈</span></div><div class="metric mint">${size(stored)}</div><small>Logical bundle size</small></article><article class="card"><div class="label">Jobs awaiting action <span>↻</span></div><div class="metric">${pending.length}</div><small>Migration and verification</small></article></div><article class="panel hero"><img src="logo.svg" alt=""><div><h2>${state.library ? "Scan a model folder" : "Choose a library folder"}</h2><p>${state.library ? "Your central library is ready. Scan a model directory and preview how its files can be shared." : "Choose a central folder on your drive to keep verified model payloads and manage compatible applications."}</p>${state.library ? button("hero-scan", "Scan models", "primary") : button("choose-library", "Choose library", "primary")}</div></article><article class="panel"><div class="panel-header"><h2>Recent migrations</h2>${button("view-jobs", "View history")}</div>${
-    pending.length
-      ? pending
-          .slice(0, 4)
-          .map(
-            (j) =>
-              `<div class="row"><div class="icon">↻</div><div class="grow"><strong>${esc(j.model.name)}</strong><small>${esc(j.id)}</small></div>${badge(j.state.replaceAll("_", " "), "warn")}</div>`,
+  const pending = state.catalog.jobs.filter(
+    (job) => !["complete", "rolled_back"].includes(job.state),
+  );
+  const complete = state.catalog.jobs.filter((job) => job.state === "complete");
+  const measured = complete.filter(
+    (job) => job.allocation && !job.allocation.unavailable,
+  );
+  const net = measured.reduce((total, job) => total + netSavings(job), 0);
+  const coverage =
+    complete.length > measured.length
+      ? "Measured completed migrations only"
+      : "Net file allocation from completed migrations";
+  const recovery = net < 0 ? `+${size(-net)} used` : size(net);
+  return `<article class="panel hero"><img src="logo.svg" alt=""><div><h2>${state.library ? "Find duplicate models" : "Choose a library folder"}</h2><p>${state.library ? "Scan your app folders, compare identical copies, and preview what you can recover." : "Choose a folder on the same volume as your models so your apps can share verified files."}</p>${state.library ? button("find-duplicates", "Find duplicate models", "primary") : button("choose-library", "Choose library", "primary")}</div></article>
+    <div class="metrics"><article class="card"><div class="label">Disk space recovered</div><div class="metric mint">${complete.length && !measured.length ? "Unavailable" : recovery}</div><small>${coverage}</small></article><article class="card"><div class="label">Recovery backups</div><div class="metric">${size(state.catalog.backup_bytes)}</div><small>Allocated to retained originals</small></article><article class="card"><div class="label">Managed models</div><div class="metric">${state.catalog.models.length}</div><small>${size(stored)} logical bundle size</small></article></div>
+    <article class="panel"><div class="panel-header"><h2>Migrations awaiting action</h2>${button("view-jobs", "View history")}</div>${
+      pending.length
+        ? pending
+            .slice(0, 4)
+            .map(
+              (job) =>
+                `<div class="row"><div class="grow"><strong>${esc(job.model.name)}</strong><small>${job.state === "preview" ? `${size(job.potential_reclaim_bytes)} estimated recovery` : esc(job.id)}</small></div>${badge(job.state.replaceAll("_", " "), "warn")}${jobControls(job)}</div>`,
+            )
+            .join("")
+        : empty(
+            "No pending migrations",
+            "You can review completed migrations in history.",
           )
-          .join("")
-      : empty(
-          "No pending migrations",
-          "Your migration history will appear here.",
-        )
-  }</article>`;
+    }</article>`;
+}
+
+function netSavings(job) {
+  return job.allocation.released_bytes - job.allocation.staged_bytes;
+}
+
+async function chooseScanFolders() {
+  const detected = state.engines.filter((engine) => engine.detected);
+  modal(
+    `<h2>Choose folders to scan</h2><p>Select the apps that use these folders. Add a folder for any app that opens models directly.</p><div class="fields" id="scan-folders">${detected
+      .map(
+        (engine) =>
+          `<label class="check-row"><input type="checkbox" data-folder="${esc(engine.root)}" value="${esc(engine.name)}" checked><span><strong>${esc(engine.name)}</strong><small>${esc(engine.root)}</small></span></label>`,
+      )
+      .join(
+        "",
+      )}</div><div class="fields"><label>App or runtime for an additional folder<input id="custom-scan-app" list="scan-app-suggestions"></label><datalist id="scan-app-suggestions">${state.engines.map((engine) => `<option value="${esc(engine.name)}"></option>`).join("")}</datalist><div>${button("add-scan-folder", "Add folder")}</div></div>`,
+    "Scan for duplicates",
+    async () => {
+      const folders = [
+        ...document.querySelectorAll("#scan-folders input:checked"),
+      ].map((field) => ({ path: field.dataset.folder, app: field.value }));
+      notice(
+        "Scanning for identical model files. Large folders may take several minutes.",
+      );
+      state.duplicates = await invoke("scan_duplicates", {
+        library: state.library,
+        folders,
+      });
+      state.page = "duplicates";
+      notice("");
+    },
+  );
+  const updateScanButton = () => {
+    $("#confirm-dialog").disabled = !$("#scan-folders input:checked");
+  };
+  $("#scan-folders").onchange = updateScanButton;
+  $("#add-scan-folder").onclick = () =>
+    run(async () => {
+      const input = $("#custom-scan-app");
+      const app = input.value.trim();
+      if (!app) {
+        input.focus();
+        return;
+      }
+      const path = await pick("Choose a folder containing AI models");
+      if (!path) return;
+      $("#scan-folders").insertAdjacentHTML(
+        "beforeend",
+        `<label class="check-row"><input type="checkbox" data-folder="${esc(path)}" value="${esc(app)}" checked><span><strong>${esc(app)}</strong><small>${esc(path)}</small></span></label>`,
+      );
+      updateScanButton();
+      $("#add-scan-folder").focus();
+    });
+  updateScanButton();
+}
+
+function chooseApplication(action) {
+  modal(
+    `<h2>Which app uses this folder?</h2><p>Enter the app or runtime you’ll use to verify the model.</p><div class="fields"><label>Application or runtime<input id="migration-app" list="migration-apps" autocomplete="off" autofocus></label><datalist id="migration-apps">${state.engines.map((engine) => `<option value="${esc(engine.name)}"></option>`).join("")}</datalist></div>`,
+    "Continue",
+    () => action($("#migration-app").value.trim()),
+  );
+  const input = $("#migration-app");
+  $("#confirm-dialog").disabled = true;
+  input.oninput = () => {
+    $("#confirm-dialog").disabled = !input.value.trim();
+  };
+}
+
+function duplicates() {
+  const { groups, warnings } = state.duplicates;
+  return `<section class="panel"><div class="panel-header"><h2>Duplicate groups</h2>${button("find-duplicates", "Scan again")}</div>
+    ${warnings.length ? `<div class="warning">${warnings.map(esc).join("<br>")}</div>` : ""}
+    ${
+      groups.length
+        ? groups
+            .map((group, index) => {
+              const eligible = group.copies.filter(
+                (copy) => copy.on_library_volume,
+              ).length;
+              const blocked = eligible !== group.copies.length;
+              const canPreview =
+                eligible &&
+                (!blocked || group.already_in_library || eligible > 1);
+              return `<article class="duplicate-group"><div class="row"><div class="grow"><h3>${esc(group.copies[0].model.name)}</h3><small>${group.copies.length} model locations · ${esc(format(group.copies[0].model.format))}</small></div><div><strong>${size(group.estimated_recovery)}</strong><small>Estimated recovery</small></div><button class="primary" data-duplicate="${index}" ${canPreview ? "" : "disabled"}>Preview migration</button></div>
+        <ul class="copy-list">${group.copies.map((copy) => `<li><strong>${esc(copy.apps.join(", "))}</strong><small>${esc(copy.model.root)} · ${esc(copy.model.name)}</small>${copy.on_library_volume ? "" : badge("Outside the library volume", "warn")}</li>`).join("")}</ul>
+        ${blocked ? `<p>Only locations on the library volume can be migrated together.</p>` : ""}
+        ${group.already_in_library ? `<p>Matching payloads are already in the library.</p>` : ""}
+      </article>`;
+            })
+            .join("")
+        : empty(
+            "No duplicate models found",
+            "Try another app folder or add a folder you use for direct model paths.",
+          )
+    }
+  </section>`;
+}
+
+async function previewMigration(copies) {
+  const job = await invoke("preview_migration", {
+    library: state.library,
+    copies,
+  });
+  await refresh();
+  const lowSpace =
+    job.available_before != null && job.available_before < job.temporary_bytes;
+  modal(
+    `<h2>Preview migration</h2><p>${esc(job.model.name)}</p><div class="fields"><p>Estimated disk space recovered after verification <strong>${size(job.potential_reclaim_bytes)}</strong></p><p>Additional staging space <strong>${size(job.temporary_bytes)}</strong></p><p>Available on the library volume <strong>${job.available_before == null ? "Unavailable" : size(job.available_before)}</strong></p><p class="path">${esc(job.root)}</p></div>
+    ${lowSpace ? '<p class="warning">Available space was below the staging requirement when this preview was created.</p>' : ""}
+    <div class="fields"><h3>Apps to verify</h3>${job.verification.map((check) => `<div><strong>${esc(check.app)}</strong>${check.paths.map((path) => `<p class="path">${esc(path)}</p>`).join("")}</div>`).join("")}<p>Quit the listed apps before staging. Original paths will point to the shared files. Recovery backups stay available until each app generates a response.</p></div>`,
+    "Stage migration",
+    () => jobAction(job.id, "apply"),
+  );
 }
 function modelRows(models, detected) {
   const filtered = models.filter((m) =>
@@ -152,7 +310,7 @@ function modelRows(models, detected) {
       );
 }
 function library() {
-  return `<div class="panel"><div class="panel-header"><h2>Discovered models</h2><input id="search" class="search" placeholder="Search models" aria-label="Search models" value="${esc(state.filter)}"></div>${state.warnings.length ? `<div class="warning">${state.warnings.map(esc).join("<br>")}</div>` : ""}${modelRows(state.scan, true)}</div><div class="panel"><div class="panel-header"><h2>Central library</h2><div class="actions">${button("download-model", "Download model", "primary")}${button("choose-library", state.library ? "Change folder" : "Choose folder")}</div></div>${modelRows(state.catalog.models, false)}</div><article class="panel"><div class="panel-header"><h2>Managed engine references</h2>${button("verify-health", "Verify library")}</div>${
+  return `<div class="panel"><div class="panel-header"><h2>Discovered models</h2><div class="actions">${state.duplicates ? button("view-duplicates", "Duplicate scan results") : ""}<input id="search" class="search" placeholder="Search models" aria-label="Search models" value="${esc(state.filter)}"></div></div>${state.warnings.length ? `<div class="warning">${state.warnings.map(esc).join("<br>")}</div>` : ""}${modelRows(state.scan, true)}</div><div class="panel"><div class="panel-header"><h2>Central library</h2><div class="actions">${button("download-model", "Download model", "primary")}${button("choose-library", state.library ? "Change folder" : "Choose folder")}</div></div>${modelRows(state.catalog.models, false)}</div><article class="panel"><div class="panel-header"><h2>Managed engine references</h2>${button("verify-health", "Verify library")}</div>${
     (state.catalog.attachments || [])
       .filter((a) => a.state !== "detached")
       .map(
@@ -166,11 +324,175 @@ function library() {
     )
   }</article>`;
 }
+const referenceProblems = {
+  missing: "Reference missing",
+  occupied: "A file or link already occupies this path",
+  folder_unavailable: "App folder is unavailable or has moved",
+  inaccessible: "App path could not be accessed",
+  shared_payload_unavailable: "Restore the shared library file first",
+  ambiguous: "More than one model claims this path",
+  migration_pending: "Finish the migration or undo for this path first",
+};
+
+async function checkLibraryHealth() {
+  if (!state.library) {
+    notice("Choose a central library first.", true);
+    return;
+  }
+  notice("Checking library files and app references…");
+  let health;
+  try {
+    health = await invoke("check_health", { library: state.library });
+  } finally {
+    notice("");
+  }
+  showIntegrityResults(health);
+}
+
+function showIntegrityResults(health, message = "", error = false) {
+  const models = [...health].sort(
+    (a, b) =>
+      Number(a.healthy) - Number(b.healthy) || a.name.localeCompare(b.name),
+  );
+  const attention = models.filter((model) => !model.healthy).length;
+  const markup = `<section id="integrity-results"><h2>Library integrity</h2>
+    <p id="integrity-status" role="status" class="${error ? "integrity-error" : ""}">${esc(message)}</p>
+    <p>${models.length ? `${attention} of ${models.length} models need attention.` : "No models to verify."}</p>
+    ${models
+      .map(
+        (model, modelIndex) => `<section class="integrity-model">
+      <div class="panel-header"><h3>${esc(model.name)}</h3>${badge(model.healthy ? "Verified" : "Needs attention", model.healthy ? "" : "warn")}</div>
+      ${model.payload_issues.map((path) => `<div class="integrity-issue"><div><strong>Missing or changed library file</strong><p class="path">${esc(path)}</p></div></div>`).join("")}
+      ${model.references
+        .map(
+          (reference, index) => `<div class="integrity-issue">
+        <div><strong>${esc(referenceProblems[reference.problem] || "Reference needs attention")}</strong>
+          <p class="path">${esc(reference.path)}</p>
+          <small>${reference.kind === "migration" ? "Migrated app reference" : "Shared app reference"}</small></div>
+        ${reference.repair ? `<button class="secondary" data-repair-model="${modelIndex}" data-repair-reference="${index}" aria-label="Repair reference at ${esc(reference.path)}">Repair</button>` : ""}
+      </div>`,
+        )
+        .join("")}
+      </section>`,
+      )
+      .join("")}</section>`;
+  if ($("#integrity-results") && $("#dialog").open) {
+    $("#dialog-content").innerHTML = markup;
+  } else {
+    modal(markup, null, null);
+  }
+  const results = $("#integrity-results");
+  results.querySelectorAll("[data-repair-reference]").forEach((control) => {
+    control.onclick = () =>
+      run(async () => {
+        const model = models[Number(control.dataset.repairModel)];
+        const reference =
+          model.references[Number(control.dataset.repairReference)];
+        const status = $("#integrity-status");
+        status.textContent = `Repairing ${reference.path}…`;
+        status.classList.remove("integrity-error");
+        results
+          .querySelectorAll("[data-repair-reference]")
+          .forEach((button) => {
+            button.disabled = true;
+          });
+        let updated;
+        let message;
+        let failed = false;
+        try {
+          updated = await invoke("repair_reference", {
+            library: state.library,
+            repair: reference.repair,
+          });
+          message = `Repaired ${reference.path}`;
+        } catch (error) {
+          failed = true;
+          message = String(error);
+          try {
+            [updated] = await invoke("check_health", {
+              library: state.library,
+              modelId: model.model_id,
+            });
+          } catch {
+            // Keep the original findings visible if the path could not be checked again.
+          }
+        }
+        if ($("#dialog").open && $("#integrity-results") === results) {
+          showIntegrityResults(
+            health.map((entry) =>
+              entry.model_id === model.model_id && updated ? updated : entry,
+            ),
+            message,
+            failed,
+          );
+          $("#cancel-dialog").focus();
+        }
+      });
+  });
+}
+
 function engines() {
   return `<div class="grid">${state.engines.map((e) => `<article class="engine"><div class="icon">${esc(e.name.slice(0, 2).toUpperCase())}</div><div class="grow"><h3>${esc(e.name)}</h3>${badge(e.detected ? "Model folder found" : "Manual setup", e.detected ? "" : "muted")}<p>${esc(e.note)}</p><p class="path">${esc(e.root || "Use a direct model path")}</p>${e.detected ? `<div class="actions"><button class="secondary" data-engine="${esc(e.id)}">Scan folder</button></div>` : ""}</div></article>`).join("")}</div><div class="panel spaced-panel"><h2>Verification</h2><p>Candidate support depends on engine version, model architecture, and hardware. After migration, load the model in the application and run a prompt before releasing recoverable copies.</p></div>`;
 }
+function jobControls(job) {
+  const verification = job.verification || [];
+  const ready = verification.every((check) => check.confirmed);
+  return `<div class="actions">
+    ${["preview", "applying"].includes(job.state) ? `<button class="primary" data-job="${job.id}" data-action="${job.state === "preview" ? "preview" : "apply"}">${job.state === "preview" ? "Review preview" : "Resume staging"}</button>` : ""}
+    ${job.state === "awaiting_verification" && verification.length ? `<button class="${ready ? "secondary" : "primary"}" data-job="${job.id}" data-action="verify">Verify apps (${verification.filter((check) => check.confirmed).length}/${verification.length})</button>` : ""}
+    ${["awaiting_verification", "finalizing"].includes(job.state) ? `<button class="primary" data-job="${job.id}" data-action="finalize" ${ready ? "" : "disabled"}>${job.state === "finalizing" ? "Resume cleanup" : "Release backups"}</button>` : ""}
+    ${!["rolled_back", "finalizing"].includes(job.state) ? `<button class="secondary" data-job="${job.id}" data-action="rollback">Undo</button>` : ""}
+  </div>`;
+}
+
+function verifyApps(job) {
+  modal(
+    `<h2>Verify each app</h2><p>Load the model from its original location. Run a short prompt such as “Say hello” and check for a response before marking the app verified.</p><div class="fields">${job.verification
+      .map(
+        (check, index) =>
+          `<label class="check-row"><input type="checkbox" name="verified-app" value="${index}" ${check.confirmed ? "checked" : ""}><span><strong>${esc(check.app)}</strong>${check.paths.map((path) => `<small>${esc(path)}</small>`).join("")}<small>I generated a response using the listed model location${check.paths.length === 1 ? "" : "s"}.</small></span></label>`,
+      )
+      .join("")}</div>`,
+    "Save verification",
+    async () => {
+      const confirmed = [
+        ...document.querySelectorAll('input[name="verified-app"]:checked'),
+      ].map((field) => Number(field.value));
+      await invoke("record_verification", {
+        library: state.library,
+        id: job.id,
+        confirmed,
+      });
+      await refresh();
+    },
+  );
+}
+
 function jobs() {
-  return `<article class="panel"><div class="panel-header"><h2>Migration transactions</h2>${button("refresh", "Refresh")}</div>${state.catalog.jobs.length ? state.catalog.jobs.map((j) => `<div class="row"><div class="icon">↻</div><div class="grow"><strong>${esc(j.model.name)}</strong><small>${size(j.logical_bytes)} • ${esc(j.id)}</small><small>${j.state === "complete" ? `Estimated eligible reclaim: ${size(j.potential_reclaim_bytes)}` : ""}</small>${badge(j.state.replaceAll("_", " "), ["complete", "rolled_back"].includes(j.state) ? "" : "warn")}</div><div class="actions">${["preview", "applying"].includes(j.state) ? `<button class="primary" data-job="${j.id}" data-action="apply">${j.state === "preview" ? "Apply" : "Resume"}</button>` : ""}${["awaiting_verification", "finalizing"].includes(j.state) ? `<button class="primary" data-job="${j.id}" data-action="finalize">I verified inference</button>` : ""}${!["rolled_back", "finalizing"].includes(j.state) ? `<button class="secondary" data-job="${j.id}" data-action="rollback">Undo</button>` : ""}</div></div>`).join("") : empty("No transactions yet", "Preview a discovered model to begin a guided migration.")}</article>`;
+  return `<article class="panel"><div class="panel-header"><h2>Migration transactions</h2>${button("refresh", "Refresh")}</div>${
+    state.catalog.jobs.length
+      ? state.catalog.jobs
+          .map((job) => {
+            const net =
+              job.allocation && !job.allocation.unavailable
+                ? netSavings(job)
+                : null;
+            const outcome =
+              net == null
+                ? "Disk space recovered unavailable"
+                : net < 0
+                  ? `${size(-net)} additional space used by the library`
+                  : `${size(net)} disk space recovered`;
+            return `<div class="row"><div class="grow"><strong>${esc(job.model.name)}</strong><small>${size(job.logical_bytes)} · ${esc(job.id)}</small>
+        ${job.state === "complete" ? `<small>${outcome}</small>` : ""}
+        ${badge(job.state.replaceAll("_", " "), ["complete", "rolled_back"].includes(job.state) ? "" : "warn")}</div>${jobControls(job)}</div>`;
+          })
+          .join("")
+      : empty(
+          "No transactions yet",
+          "Preview a discovered model to begin a guided migration.",
+        )
+  }</article>`;
 }
 function settings() {
   const c = state.companion;
@@ -240,6 +562,10 @@ function wireCompanion() {
   });
 }
 async function downloadDialog() {
+  if (state.downloading || hasActiveDownload()) {
+    navigate("activity");
+    return;
+  }
   if (!state.library) {
     await chooseLibrary();
     if (!state.library) return;
@@ -251,6 +577,7 @@ async function downloadDialog() {
       const repo = $("#hf-repo").value.trim();
       const revision = $("#hf-revision").value.trim();
       const token = $("#hf-token").value.trim();
+      $("#hf-token").value = "";
       notice("Retrieving repository metadata…");
       const info = await invoke("hf_list", { repo, revision, token });
       const options = info.files.filter((f) => f.name.endsWith(".gguf"));
@@ -268,66 +595,238 @@ async function downloadDialog() {
           modal(
             `<h2>Confirm download</h2><p>${esc(info.repo)} · ${files.length} files · ${uncertain ? "At least " : ""}${size(total)}</p><p>License: ${esc(info.license)}. Review the repository license and available disk space before proceeding.</p><div class="stack detail">${files.map((f) => `<div>${esc(f.name)} · ${f.bytes == null ? "Unknown size" : size(f.bytes)}</div>`).join("")}</div>`,
             "Download verified files",
-            async () => {
-              notice(
-                "Downloading model files. Large downloads may take several minutes. Retrying the same immutable revision can resume verified partial payloads.",
-              );
-              const results = await invoke("hf_download", {
-                library: state.library,
+            () =>
+              startDownload("hf_download", {
                 repo,
                 revision: info.revision,
                 filename,
                 token,
-              });
-              await refresh();
-              notice(`Imported ${results.length} verified model bundle(s).`);
-            },
+              }),
           );
         },
       );
     },
   );
 }
+const downloadPhases = {
+  preparing: "Checking repository",
+  downloading: "Downloading",
+  verifying: "Verifying",
+  importing: "Adding to library",
+  interrupted: "Interrupted",
+  failed: "Failed",
+  complete: "Complete",
+};
+const downloadIsActive = (job) =>
+  ["preparing", "downloading", "verifying", "importing"].includes(job.phase);
+const hasActiveDownload = () => state.downloads?.some(downloadIsActive);
+
+function activity() {
+  return `<article class="panel"><div class="panel-header"><h2>Model downloads</h2>${button("download-model", "Download model", "primary")}</div><div id="download-list">${downloadList()}</div></article>`;
+}
+
+function downloadList() {
+  if (!state.library) {
+    return empty(
+      "Choose a library to start",
+      "Download history is saved with your library.",
+    );
+  }
+  if (!state.downloads) return "<p>Loading downloads…</p>";
+  if (!state.downloads.length) {
+    if (state.downloading) return "<p>Starting download…</p>";
+    return empty(
+      "No downloads yet",
+      "Download a model from Hugging Face to track it here.",
+    );
+  }
+  const busy = state.downloading || hasActiveDownload();
+  return state.downloads
+    .map((job) => {
+      const retryable = ["failed", "interrupted"].includes(job.phase);
+      const bytes = job.verified_bytes + job.file_bytes;
+      const knownSize = job.total_bytes > 0;
+      const received = knownSize
+        ? `${size(bytes)} of ${size(job.total_bytes)}`
+        : size(bytes);
+      const progress =
+        job.phase === "complete" || (!knownSize && !downloadIsActive(job))
+          ? ""
+          : `<progress aria-label="Download progress for ${esc(job.repo)}" ${knownSize ? `max="${job.total_bytes}" value="${Math.min(bytes, job.total_bytes)}"` : ""}></progress>`;
+      return `<section class="download-job">
+      <div class="panel-header"><div class="grow"><h3>${esc(job.repo)}</h3><p>${esc(job.filename || "SafeTensors / MLX checkpoint")}</p><small title="${esc(job.revision)}">Revision ${esc(job.revision.slice(0, 12))}</small></div>
+      ${badge(downloadPhases[job.phase] || job.phase, retryable ? "warn" : "")}</div>
+      ${progress}
+      <p>${received}${job.total_files ? ` · ${job.verified_files} of ${job.total_files} files verified` : ""}</p>
+      ${job.current_file ? `<p class="path">${retryable ? "Last file" : "Current file"} · ${esc(job.current_file)}</p>` : ""}
+      ${job.error ? `<p class="download-error">${esc(job.error)}</p>` : ""}
+      ${retryable ? `<div class="actions"><button class="secondary" data-retry-download="${esc(job.id)}" ${busy ? "disabled" : ""}>Retry download</button></div>` : ""}
+      </section>`;
+    })
+    .join("");
+}
+
+function updateDownloadList() {
+  const list = $("#download-list");
+  if (!list) return;
+  const focusedJob = document.activeElement?.dataset.retryDownload;
+  list.innerHTML = downloadList();
+  list.querySelectorAll("[data-retry-download]").forEach((control) => {
+    if (control.dataset.retryDownload === focusedJob) control.focus();
+  });
+}
+
+let downloadPoll = null;
+let downloadRefresh = null;
+
+async function refreshDownloads() {
+  if (!state.library) return;
+  if (downloadRefresh?.library === state.library)
+    return downloadRefresh.promise;
+  const library = state.library;
+  const promise = (async () => {
+    try {
+      const jobs = await invoke("hf_download_jobs", { library });
+      if (
+        state.library === library &&
+        JSON.stringify(jobs) !== JSON.stringify(state.downloads)
+      ) {
+        state.downloads = jobs;
+        updateDownloadList();
+      }
+    } catch (error) {
+      if (state.page === "activity" && state.library === library)
+        notice(String(error), true);
+    }
+  })();
+  downloadRefresh = { library, promise };
+  await promise;
+  if (downloadRefresh?.promise === promise) downloadRefresh = null;
+}
+
+function scheduleDownloadPolling() {
+  if (downloadPoll !== null) clearTimeout(downloadPoll);
+  downloadPoll = null;
+  if (state.page !== "activity" || !state.library) return;
+  downloadPoll = setTimeout(async () => {
+    await refreshDownloads();
+    scheduleDownloadPolling();
+  }, 750);
+}
+
+function startDownload(command, args) {
+  if (state.downloading) return;
+  const library = state.library;
+  state.downloading = true;
+  notice("");
+  navigate("activity");
+  void (async () => {
+    try {
+      const models = await invoke(command, { library, ...args });
+      state.catalog = await invoke("library_catalog", { library });
+      notice(
+        `Imported ${models.length} verified model bundle${models.length === 1 ? "" : "s"}.`,
+      );
+    } catch (error) {
+      notice(String(error), true);
+    } finally {
+      state.downloading = false;
+      await refreshDownloads();
+      render();
+      scheduleDownloadPolling();
+    }
+  })();
+}
+
+function retryDownload(job) {
+  const retry = (token) =>
+    startDownload("hf_retry_download", { id: job.id, token });
+  if (!job.needs_token) {
+    retry("");
+    return;
+  }
+  modal(
+    `<h2>Retry download</h2><p>${esc(job.repo)} · revision ${esc(job.revision.slice(0, 12))}</p><p>Enter a Hugging Face access token for this attempt.</p><div class="fields"><label>Access token<input id="retry-token" type="password" autocomplete="off" autofocus></label></div>`,
+    "Retry download",
+    () => {
+      const input = $("#retry-token");
+      const token = input.value.trim();
+      input.value = "";
+      retry(token);
+    },
+  );
+}
+
 function navigate(page) {
   state.page = page;
   state.filter = "";
   render();
+  if (page === "activity") void refreshDownloads();
+  scheduleDownloadPolling();
 }
 function render() {
+  const activePage = state.page === "duplicates" ? "library" : state.page;
   document.querySelectorAll("nav button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.page === state.page);
+    b.classList.toggle("active", b.dataset.page === activePage);
     b.setAttribute(
       "aria-current",
-      b.dataset.page === state.page ? "page" : "false",
+      b.dataset.page === activePage ? "page" : "false",
     );
   });
   $("#heading").textContent = titles[state.page][0];
   $("#description").textContent = titles[state.page][1];
   $("#sidebar-path").textContent = state.library || "Choose a folder to start";
-  $("#content").innerHTML = { overview, library, engines, jobs, settings }[
-    state.page
-  ]();
+  $("#content").innerHTML = {
+    overview,
+    library,
+    activity,
+    duplicates,
+    engines,
+    jobs,
+    settings,
+  }[state.page]();
   wireCompanion();
   $("#choose-library")?.addEventListener("click", () => run(chooseLibrary));
   $("#download-model")?.addEventListener("click", () => run(downloadDialog));
-  $("#hero-scan")?.addEventListener("click", () => run(() => scanFolder()));
+  $("#download-list")?.addEventListener("click", (event) => {
+    const control = event.target.closest("[data-retry-download]");
+    if (control && !control.disabled) {
+      const job = state.downloads.find(
+        (download) => download.id === control.dataset.retryDownload,
+      );
+      if (job) retryDownload(job);
+    }
+  });
+  $("#find-duplicates")?.addEventListener("click", () =>
+    run(chooseScanFolders),
+  );
+  document.querySelectorAll("[data-duplicate]").forEach((button) => {
+    button.onclick = () =>
+      run(() =>
+        previewMigration(
+          state.duplicates.groups[
+            Number(button.dataset.duplicate)
+          ].copies.filter((copy) => copy.on_library_volume),
+        ),
+      );
+  });
   $("#view-jobs")?.addEventListener("click", () => navigate("jobs"));
+  $("#view-duplicates")?.addEventListener("click", () =>
+    navigate("duplicates"),
+  );
   $("#refresh")?.addEventListener("click", () => run(refresh));
   $("#search")?.addEventListener("change", (e) => {
     state.filter = e.target.value;
     render();
   });
-  document
-    .querySelectorAll("[data-engine]")
-    .forEach(
-      (b) =>
-        (b.onclick = () =>
-          run(() =>
-            scanFolder(
-              state.engines.find((e) => e.id === b.dataset.engine).root,
-            ),
-          )),
-    );
+  document.querySelectorAll("[data-engine]").forEach(
+    (b) =>
+      (b.onclick = () =>
+        run(() => {
+          const engine = state.engines.find((e) => e.id === b.dataset.engine);
+          return scanFolder(engine.root, engine.name);
+        })),
+  );
   document.querySelectorAll("[data-detail]").forEach(
     (b) =>
       (b.onclick = () =>
@@ -361,28 +860,13 @@ function render() {
             if (!state.library) return;
           }
           const model = state.scan[Number(b.dataset.migrate)];
-          const j = await invoke("preview_migration", {
-            library: state.library,
-            model,
-          });
-          await refresh();
-          modal(
-            `<h2>Preview migration</h2><p>${esc(model.name)} · ${size(j.logical_bytes)}</p><div class="fields"><p>Existing verified payload: ${size(j.already_stored_bytes)}</p><p>Additional staging space: ${size(j.temporary_bytes)}</p><p>Estimated eligible duplicate reclaim: ${size(j.potential_reclaim_bytes)}</p><p>Available library volume space: ${j.available_before == null ? "Unavailable" : size(j.available_before)}</p><p>Destination: <span class="path">${esc(j.root)}</span></p><p>Original files will be temporarily backed up and replaced with hard links. Same-volume hard links are required. Keep sufficient free space for a staged copy. Physical savings depend on allocation and existing links.</p><p>Confirm inference in each affected application before final cleanup.</p></div>`,
-            `Stage migration`,
-            () => jobAction(j.id, "apply"),
-          );
+          const preview = (app) =>
+            previewMigration([{ model, apps: [app], on_library_volume: true }]);
+          if (state.scanApp) await preview(state.scanApp);
+          else chooseApplication(preview);
         })),
   );
-  $("#verify-health")?.addEventListener("click", () =>
-    run(async () => {
-      const health = await invoke("check_health", { library: state.library });
-      modal(
-        `<h2>Library integrity</h2>${health.map((h) => `<div class="row"><div class="grow"><strong>${esc(h.name)}</strong>${h.issues.map((i) => `<small>${esc(i)}</small>`).join("")}</div>${badge(h.healthy ? "Verified" : "Needs attention", h.healthy ? "" : "warn")}</div>`).join("") || "<p>No models to verify.</p>"}`,
-        null,
-        null,
-      );
-    }),
-  );
+  $("#verify-health")?.addEventListener("click", () => run(checkLibraryHealth));
   document.querySelectorAll("[data-attach]").forEach(
     (b) =>
       (b.onclick = () =>
@@ -454,6 +938,12 @@ function render() {
             "Restore copies",
             () => jobAction(job, action),
           );
+        else if (action === "preview")
+          showMigrationPreview(
+            state.catalog.jobs.find((entry) => entry.id === job),
+          );
+        else if (action === "verify")
+          verifyApps(state.catalog.jobs.find((entry) => entry.id === job));
         else if (action === "finalize")
           modal(
             "<h2>Release recovery backups?</h2><p>Confirm you successfully loaded this model and generated a response in each affected application. Original backup paths will be removed after integrity checks.</p>",
@@ -472,7 +962,11 @@ async function jobAction(id, action) {
       id,
       action,
     });
-    notice(`Migration ${job.state.replaceAll("_", " ")}.`);
+    notice(
+      job.state === "awaiting_verification"
+        ? "Model paths are shared. Verify each app to release the recovery backups."
+        : `Migration ${job.state.replaceAll("_", " ")}.`,
+    );
   } finally {
     await refresh();
     state.page = "jobs";

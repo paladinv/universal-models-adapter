@@ -3,13 +3,16 @@ use crate::{
     db, ensure_payload, hash_file, root_existing, safe_relative, safe_store_dir, scan, Bundle,
     Mapping, Result,
 };
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use ureq::{Agent, AgentBuilder, Response};
 use url::Url;
@@ -50,12 +53,16 @@ fn get(client: &Agent, mut url: Url, token: &str, range: Option<u64>) -> Result<
         if let Some(offset) = range {
             request = request.set("Range", &format!("bytes={offset}-"));
         }
-        let response = request.call().map_err(|e| match e {
-            ureq::Error::Status(code, _) => format!("Hugging Face returned HTTP {code}"),
-            ureq::Error::Transport(_) => {
-                "HTTPS request failed; check connectivity and credentials".into()
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(416, response)) if range.is_some() => return Ok(response),
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(format!("Hugging Face returned HTTP {code}").into());
             }
-        })?;
+            Err(ureq::Error::Transport(_)) => {
+                return Err("HTTPS request failed; check connectivity and credentials".into());
+            }
+        };
         if matches!(response.status(), 301 | 302 | 303 | 307 | 308) {
             url = url.join(
                 response
@@ -205,14 +212,199 @@ pub fn select(repository: &Repository, filename: &str) -> Result<Vec<RemoteFile>
     }
     Ok(files)
 }
-fn fetch(
-    client: &Agent,
-    repo: &Repository,
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Preparing,
+    Downloading,
+    Verifying,
+    Importing,
+    Interrupted,
+    Failed,
+    Complete,
+}
+
+impl Phase {
+    fn running(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing | Self::Downloading | Self::Verifying | Self::Importing
+        )
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DownloadJob {
+    id: String,
+    repo: String,
+    revision: String,
+    filename: String,
+    phase: Phase,
+    current_file: Option<String>,
+    file_bytes: u64,
+    verified_bytes: u64,
+    total_bytes: Option<u64>,
+    verified_files: usize,
+    total_files: usize,
+    needs_token: bool,
+    error: Option<String>,
+    model_ids: Vec<String>,
+    verified_hashes: BTreeMap<String, String>,
+}
+
+impl DownloadJob {
+    fn new(id: String, repo: &str, revision: &str, filename: &str) -> Self {
+        Self {
+            id,
+            repo: repo.into(),
+            revision: revision.into(),
+            filename: filename.into(),
+            phase: Phase::Preparing,
+            current_file: None,
+            file_bytes: 0,
+            verified_bytes: 0,
+            total_bytes: None,
+            verified_files: 0,
+            total_files: 0,
+            needs_token: false,
+            error: None,
+            model_ids: Vec::new(),
+            verified_hashes: BTreeMap::new(),
+        }
+    }
+}
+
+fn save(connection: &Connection, job: &DownloadJob) -> Result<()> {
+    connection.execute(
+        "INSERT INTO downloads(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+        params![job.id, serde_json::to_string(job)?],
+    )?;
+    Ok(())
+}
+
+fn load(connection: &Connection, id: &str) -> Result<Option<DownloadJob>> {
+    let data: Option<String> = connection
+        .query_row("SELECT data FROM downloads WHERE id=?1", [id], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(data.as_deref().map(serde_json::from_str).transpose()?)
+}
+
+fn job_lock(root: &Path, id: &str, create: bool) -> Result<File> {
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("Invalid download job ID".into());
+    }
+    let dir = root.join(".downloads");
+    if !fs::symlink_metadata(&dir)?.is_dir() {
+        return Err("Download directory is not a regular directory".into());
+    }
+    let path = dir.join(format!("{id}.lock"));
+    if fs::symlink_metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+        return Err("Download lock path is not a regular file".into());
+    }
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)?)
+}
+
+pub fn jobs(library: &Path) -> Result<Vec<DownloadJob>> {
+    let root = root_existing(library)?;
+    let connection = db(&root)?;
+    let mut statement = connection.prepare("SELECT data FROM downloads ORDER BY rowid DESC")?;
+    let mut results = Vec::new();
+    for row in statement.query_map([], |row| row.get::<_, String>(0))? {
+        let mut job: DownloadJob = serde_json::from_str(&row?)?;
+        if job.phase.running() {
+            let active = job_lock(&root, &job.id, false).is_ok_and(|lock| {
+                matches!(lock.try_lock(), Err(std::fs::TryLockError::WouldBlock))
+            });
+            if !active {
+                job.phase = Phase::Interrupted;
+            }
+        }
+        results.push(job);
+    }
+    Ok(results)
+}
+
+struct Transfer<'a> {
+    connection: &'a Connection,
+    job: &'a mut DownloadJob,
+    last_update: Instant,
+}
+
+impl Transfer<'_> {
+    fn save(&mut self) -> Result<()> {
+        save(self.connection, self.job)?;
+        self.last_update = Instant::now();
+        Ok(())
+    }
+
+    fn phase(&mut self, phase: Phase, file_bytes: u64) -> Result<()> {
+        self.job.phase = phase;
+        self.job.file_bytes = file_bytes;
+        self.save()
+    }
+
+    fn progress(&mut self, bytes: u64) -> Result<()> {
+        self.job.file_bytes = bytes;
+        if self.last_update.elapsed() >= Duration::from_millis(350) {
+            self.save()?;
+        }
+        Ok(())
+    }
+}
+
+fn reusable_file(
+    path: &Path,
+    file: &RemoteFile,
+    known_hash: Option<&str>,
+) -> Option<(String, u64)> {
+    let expected_hash = file.sha256.as_deref().or(known_hash)?;
+    hash_file(path).ok().filter(|(hash, size)| {
+        hash == expected_hash && file.bytes.is_none_or(|expected| expected == *size)
+    })
+}
+
+fn valid_resume_range(response: &Response, offset: u64, expected: Option<u64>) -> bool {
+    response.header("Content-Range").is_some_and(|header| {
+        let Some((range, total)) = header
+            .strip_prefix("bytes ")
+            .and_then(|value| value.split_once('/'))
+        else {
+            return false;
+        };
+        let Some((start, end)) = range.split_once('-') else {
+            return false;
+        };
+        start.parse::<u64>() == Ok(offset)
+            && end
+                .parse::<u64>()
+                .ok()
+                .zip(total.parse::<u64>().ok())
+                .is_some_and(|(end, total)| {
+                    end >= offset
+                        && end.checked_add(1) == Some(total)
+                        && expected.is_none_or(|bytes| bytes == total)
+                })
+    })
+}
+
+fn transfer_file(
     file: &RemoteFile,
     stage: &Path,
-    token: &str,
-) -> Result<PathBuf> {
+    transfer: &mut Transfer<'_>,
+    mut request: impl FnMut(Option<u64>) -> Result<Response>,
+) -> Result<u64> {
     let relative = Path::new(&file.name);
+    if !safe_relative(relative) {
+        return Err("Unsafe download path".into());
+    }
     let parent = relative.parent().ok_or("Invalid file path")?;
     if !parent.as_os_str().is_empty() {
         safe_store_dir(stage, parent)?;
@@ -224,58 +416,77 @@ fn fetch(
             .ok_or("Missing file name")?
             .to_string_lossy()
     ));
-    if fs::symlink_metadata(&dest).is_ok_and(|m| m.file_type().is_symlink())
-        || fs::symlink_metadata(&partial).is_ok_and(|m| m.file_type().is_symlink())
+    for path in [&dest, &partial] {
+        if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+            return Err("Download path is not a regular file".into());
+        }
+    }
+
+    let known_hash = transfer.job.verified_hashes.get(&file.name).cloned();
+    transfer.job.current_file = Some(file.name.clone());
+    transfer.phase(Phase::Verifying, 0)?;
+    if let Some((_, bytes)) = reusable_file(&dest, file, known_hash.as_deref()) {
+        return Ok(bytes);
+    }
+    let partial_size = fs::metadata(&partial).map_or(0, |meta| meta.len());
+    if partial_size > 0 && file.bytes.is_none_or(|size| partial_size == size) {
+        if let Some((hash, bytes)) = reusable_file(&partial, file, known_hash.as_deref()) {
+            transfer.job.verified_hashes.insert(file.name.clone(), hash);
+            transfer.save()?;
+            fs::rename(&partial, &dest)?;
+            return Ok(bytes);
+        }
+    }
+
+    // A partial file can only be resumed when there is a checksum for the complete result.
+    let mut offset = if (file.sha256.is_some() || known_hash.is_some())
+        && file.bytes.is_none_or(|size| partial_size < size)
     {
-        return Err("Download path is a symbolic link".into());
-    }
-    let matches = |path: &Path| -> bool {
-        hash_file(path).is_ok_and(|(hash, size)| {
-            file.bytes.is_none_or(|b| b == size)
-                && file
-                    .sha256
-                    .as_ref()
-                    .map_or(file.bytes.is_some(), |h| h == &hash)
-        })
-    };
-    if dest.is_file() && matches(&dest) {
-        return Ok(dest);
-    }
-    if dest.exists() {
-        return Err("Final download path is occupied; review the staged file".into());
-    }
-    let (owner, name) = repo_parts(&repo.repo)?;
-    let mut parts = vec![owner, name, "resolve", &repo.revision];
-    parts.extend(
-        relative
-            .iter()
-            .map(|v| v.to_str().ok_or("Non-UTF-8 path"))
-            .collect::<std::result::Result<Vec<_>, _>>()?,
-    );
-    let url = endpoint(&parts)?;
-    let offset = if file.sha256.is_some() {
-        fs::metadata(&partial).map(|m| m.len()).unwrap_or(0)
+        partial_size
     } else {
         0
     };
-    if offset > 0 && file.bytes == Some(offset) && matches(&partial) {
-        fs::rename(&partial, &dest)?;
-        return Ok(dest);
+    if offset == 0 && partial_size > 0 {
+        fs::remove_file(&partial)?;
     }
-    let response = get(
-        client,
-        url,
-        token,
-        if offset > 0 { Some(offset) } else { None },
-    )?;
-    let append = offset > 0 && response.status() == 206;
-    if append
-        && !response
-            .header("Content-Range")
-            .is_some_and(|v| v.starts_with(&format!("bytes {offset}-")))
+    let available = crate::available_space(stage);
+    if available
+        .zip(file.bytes)
+        .is_some_and(|(free, bytes)| free < bytes.saturating_sub(offset))
     {
-        return Err("Unexpected resume range".into());
+        return Err("Insufficient free space for the remaining file data".into());
     }
+
+    transfer.phase(Phase::Downloading, offset)?;
+    let response = request((offset > 0).then_some(offset))?;
+    let response = if offset > 0
+        && (response.status() == 416
+            || response.status() == 206 && !valid_resume_range(&response, offset, file.bytes))
+    {
+        let response = request(None)?;
+        if response.status() != 200 {
+            return Err("Unexpected response while restarting this file".into());
+        }
+        response
+    } else {
+        response
+    };
+    let append =
+        offset > 0 && response.status() == 206 && valid_resume_range(&response, offset, file.bytes);
+    if !append && response.status() != 200 {
+        return Err("Unexpected download response".into());
+    }
+    if !append && offset > 0 {
+        if available
+            .zip(file.bytes)
+            .is_some_and(|(free, bytes)| free.saturating_add(offset) < bytes)
+        {
+            return Err("Insufficient free space to restart this file".into());
+        }
+        offset = 0;
+        transfer.phase(Phase::Downloading, offset)?;
+    }
+
     let mut reader = response.into_reader();
     let mut output = OpenOptions::new()
         .write(true)
@@ -283,20 +494,48 @@ fn fetch(
         .append(append)
         .truncate(!append)
         .open(&partial)?;
-    std::io::copy(&mut reader, &mut output)?;
+    let mut buffer = vec![0; 256 * 1024];
+    let mut received = offset;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        received += count as u64;
+        if file.bytes.is_some_and(|size| received > size) {
+            drop(output);
+            fs::remove_file(&partial)?;
+            return Err(
+                "Downloaded file exceeded its published size; retry to fetch it again".into(),
+            );
+        }
+        output.write_all(&buffer[..count])?;
+        transfer.progress(received)?;
+    }
     output.sync_all()?;
     drop(output);
+
+    transfer.phase(Phase::Verifying, received)?;
     let (hash, bytes) = hash_file(&partial)?;
-    if file.bytes.is_some_and(|size| size != bytes)
-        || file
-            .sha256
-            .as_ref()
-            .is_some_and(|expected| expected != &hash)
-    {
-        return Err("Downloaded file failed length or SHA-256 verification; remove the incomplete staged file before retrying".into());
+    if file.bytes.is_some_and(|size| bytes < size) {
+        return Err("Download ended before the complete file arrived".into());
     }
+    if file
+        .sha256
+        .as_deref()
+        .or(known_hash.as_deref())
+        .is_some_and(|expected| expected != hash)
+    {
+        fs::remove_file(&partial)?;
+        transfer.job.file_bytes = 0;
+        return Err("Downloaded file failed SHA-256 verification; retry to fetch it again".into());
+    }
+    // Persist the verified digest before publishing the staged file. If the process
+    // exits here, the next attempt can verify the partial file and promote it.
+    transfer.job.verified_hashes.insert(file.name.clone(), hash);
+    transfer.save()?;
     fs::rename(&partial, &dest)?;
-    Ok(dest)
+    Ok(bytes)
 }
 
 pub fn download(
@@ -306,27 +545,110 @@ pub fn download(
     filename: &str,
     token: &str,
 ) -> Result<Vec<Bundle>> {
-    let root = root_existing(library)?;
-    let _guard = crate::lock_library(&root)?;
-    // Resolve metadata again so the confirmed immutable revision and file list cannot be stale.
-    let repository = list(repo, revision, token)?;
-    if repository.revision != revision {
+    repo_parts(repo)?;
+    if revision.len() != 40 || !revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("Select the resolved immutable commit from the preview".into());
     }
-    let selected = select(&repository, filename)?;
-    let expected: u64 = selected.iter().filter_map(|f| f.bytes).sum();
-    if crate::available_space(&root).is_some_and(|space| space < expected) {
-        return Err("Insufficient known free space for this download".into());
+    let id = hex::encode(Sha256::digest(format!("{repo}:{revision}:{filename}")));
+    let root = root_existing(library)?;
+    let _guard = crate::lock_library(&root)?;
+    let connection = db(&root)?;
+    let job =
+        load(&connection, &id)?.unwrap_or_else(|| DownloadJob::new(id, repo, revision, filename));
+    run_job(&root, &connection, job, token)
+}
+
+pub fn retry(library: &Path, id: &str, token: &str) -> Result<Vec<Bundle>> {
+    let root = root_existing(library)?;
+    let _guard = crate::lock_library(&root)?;
+    let connection = db(&root)?;
+    let job = load(&connection, id)?.ok_or("Download job not found")?;
+    run_job(&root, &connection, job, token)
+}
+
+fn run_job(
+    root: &Path,
+    connection: &Connection,
+    mut job: DownloadJob,
+    token: &str,
+) -> Result<Vec<Bundle>> {
+    if job.phase == Phase::Complete {
+        return job
+            .model_ids
+            .iter()
+            .map(|id| {
+                let data: String =
+                    connection.query_row("SELECT data FROM models WHERE id=?1", [id], |row| {
+                        row.get(0)
+                    })?;
+                Ok(serde_json::from_str(&data)?)
+            })
+            .collect();
     }
-    let key = hex::encode(Sha256::digest(format!(
-        "{}:{}:{filename}",
-        repository.repo, repository.revision
-    )));
-    let staged = safe_store_dir(&root, &PathBuf::from(".downloads").join(key))?;
+
+    safe_store_dir(root, Path::new(".downloads"))?;
+    let lock = job_lock(root, &job.id, true)?;
+    lock.try_lock()?;
+    job.error = None;
+    job.needs_token |= !token.trim().is_empty();
+    let file_bytes = job.file_bytes;
+    let mut transfer = Transfer {
+        connection,
+        job: &mut job,
+        last_update: Instant::now(),
+    };
+    transfer.phase(Phase::Preparing, file_bytes)?;
+    match download_payload(root, &mut transfer, token) {
+        Ok(models) => Ok(models),
+        Err(error) => {
+            let message = error.to_string();
+            transfer.job.needs_token |= matches!(
+                message.as_str(),
+                "Hugging Face returned HTTP 401" | "Hugging Face returned HTTP 403"
+            );
+            transfer.job.error = Some(message);
+            transfer.job.phase = Phase::Failed;
+            transfer.save()?;
+            Err(error)
+        }
+    }
+}
+
+fn download_payload(root: &Path, transfer: &mut Transfer<'_>, token: &str) -> Result<Vec<Bundle>> {
+    // Revalidate the file selection against the same immutable revision on every attempt.
+    let repository = list(&transfer.job.repo, &transfer.job.revision, token)?;
+    if repository.revision != transfer.job.revision {
+        return Err("The repository no longer resolves to the selected commit".into());
+    }
+    let selected = select(&repository, &transfer.job.filename)?;
+    transfer.job.total_bytes = selected.iter().map(|file| file.bytes).sum();
+    transfer.job.total_files = selected.len();
+    transfer.job.verified_bytes = 0;
+    transfer.job.verified_files = 0;
+    transfer.job.file_bytes = 0;
+    let staged = safe_store_dir(root, &Path::new(".downloads").join(&transfer.job.id))?;
     let client = http();
+    let (owner, name) = repo_parts(&repository.repo)?;
     for file in &selected {
-        fetch(&client, &repository, file, &staged, token)?;
+        let mut parts = vec![owner, name, "resolve", &repository.revision];
+        parts.extend(
+            Path::new(&file.name)
+                .iter()
+                .map(|part| part.to_str().ok_or("Non-UTF-8 path"))
+                .collect::<std::result::Result<Vec<_>, _>>()?,
+        );
+        let url = endpoint(&parts)?;
+        let bytes = transfer_file(file, &staged, transfer, |range| {
+            get(&client, url.clone(), token, range)
+        })?;
+        transfer.job.verified_bytes += bytes;
+        transfer.job.verified_files += 1;
+        transfer.job.file_bytes = 0;
+        transfer.save()?;
     }
+
+    transfer.job.current_file = None;
+    transfer.phase(Phase::Importing, 0)?;
     let result = scan(&staged)?;
     if result.models.is_empty() {
         return Err(format!(
@@ -335,14 +657,13 @@ pub fn download(
         )
         .into());
     }
-    let connection = db(&root)?;
+
     let mut imported = Vec::new();
     for mut model in result.models {
         let model_root = root.join("models").join(&model.id);
         for file in &model.files {
-            let source = model.root.join(&file.path);
             let mapping = Mapping {
-                source: source.clone(),
+                source: model.root.join(&file.path),
                 destination: model_root.join(&file.path),
                 hash: file.hash.clone(),
                 bytes: file.bytes,
@@ -350,7 +671,7 @@ pub fn download(
                 state: "download".into(),
                 replaced: false,
             };
-            ensure_payload(&root, &mapping)?;
+            ensure_payload(root, &mapping)?;
         }
         model.root = model_root;
         model.provenance = Some(format!(
@@ -358,18 +679,132 @@ pub fn download(
             repository.repo, repository.revision
         ));
         model.license = Some(repository.license.clone());
-        model.source_boundary = Some(root.clone());
-        connection.execute("INSERT INTO models(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",rusqlite::params![&model.id,serde_json::to_string(&model)?])?;
+        model.source_boundary = Some(root.to_owned());
         imported.push(model);
     }
-    // Only the known staged download tree is removed after verified registration.
-    if staged.starts_with(root.join(".downloads")) {
-        for file in &selected {
-            let path = staged.join(&file.name);
-            if path.is_file() && !fs::symlink_metadata(&path)?.file_type().is_symlink() {
-                fs::remove_file(path)?;
-            }
+
+    // Keep verified staging files until both the catalog and the completed job are durable.
+    let transaction = transfer.connection.unchecked_transaction()?;
+    for model in &imported {
+        transaction.execute(
+            "INSERT INTO models(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",
+            params![model.id, serde_json::to_string(model)?],
+        )?;
+    }
+    transfer.job.model_ids = imported.iter().map(|model| model.id.clone()).collect();
+    transfer.job.phase = Phase::Complete;
+    transfer.job.verified_hashes.clear();
+    save(&transaction, transfer.job)?;
+    transaction.commit()?;
+    for file in &selected {
+        let path = staged.join(&file.name);
+        if fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+            let _ = fs::remove_file(path);
         }
     }
     Ok(imported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_reuses_verified_file_and_resumes_remaining_bytes_after_restart() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.build/qa")
+            .join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&root).unwrap();
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let fixture = Fixture(root);
+        let root = &fixture.0;
+        let id = "a".repeat(64);
+        let stage = safe_store_dir(root, &Path::new(".downloads").join(&id)).unwrap();
+        let first = RemoteFile {
+            name: "config.json".into(),
+            bytes: Some(2),
+            sha256: None,
+        };
+        let second = RemoteFile {
+            name: "weights.safetensors".into(),
+            bytes: Some(6),
+            sha256: Some(hex::encode(Sha256::digest(b"abcdef"))),
+        };
+        {
+            let connection = db(root).unwrap();
+            let mut job = DownloadJob::new(id.clone(), "qa/test", &"b".repeat(40), "");
+            let lock = job_lock(root, &id, true).unwrap();
+            lock.try_lock().unwrap();
+            let mut transfer = Transfer {
+                connection: &connection,
+                job: &mut job,
+                last_update: Instant::now(),
+            };
+            let bytes = transfer_file(&first, &stage, &mut transfer, |range| {
+                assert_eq!(range, None);
+                Ok(Response::new(200, "OK", "{}")?)
+            })
+            .unwrap();
+            transfer.job.verified_bytes = bytes;
+            transfer.job.verified_files = 1;
+            let result = transfer_file(&second, &stage, &mut transfer, |range| {
+                assert_eq!(range, None);
+                Ok(Response::new(200, "OK", "abc")?)
+            });
+            assert!(result.is_err());
+            assert_eq!(jobs(root).unwrap()[0].phase, Phase::Verifying);
+        }
+
+        let history = jobs(root).unwrap();
+        assert_eq!(history[0].phase, Phase::Interrupted);
+        assert_eq!(history[0].verified_files, 1);
+        assert_eq!(history[0].file_bytes, 3);
+        assert_eq!(
+            history[0].current_file.as_deref(),
+            Some("weights.safetensors")
+        );
+
+        let connection = db(root).unwrap();
+        let mut job = load(&connection, &id).unwrap().unwrap();
+        let mut transfer = Transfer {
+            connection: &connection,
+            job: &mut job,
+            last_update: Instant::now(),
+        };
+        assert_eq!(
+            transfer_file(&first, &stage, &mut transfer, |_| panic!(
+                "verified file was requested again"
+            ))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            transfer_file(&second, &stage, &mut transfer, |range| {
+                assert_eq!(range, Some(3));
+                Ok(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\n\r\ndef"
+                        .parse()?,
+                )
+            })
+            .unwrap(),
+            6
+        );
+        assert_eq!(fs::read(stage.join(&second.name)).unwrap(), b"abcdef");
+
+        fs::write(stage.join(&first.name), b"[]").unwrap();
+        assert_eq!(
+            transfer_file(&first, &stage, &mut transfer, |range| {
+                assert_eq!(range, None);
+                Ok(Response::new(200, "OK", "{}")?)
+            })
+            .unwrap(),
+            2
+        );
+        assert_eq!(fs::read(stage.join(&first.name)).unwrap(), b"{}");
+    }
 }

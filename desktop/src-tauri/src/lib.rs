@@ -82,12 +82,17 @@ pub struct Migration {
     pub available_before: Option<u64>,
     #[serde(default)]
     pub available_after: Option<u64>,
+    #[serde(default)]
+    pub verification: Vec<guided::Verification>,
+    #[serde(default)]
+    pub allocation: Option<guided::Allocation>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
     pub models: Vec<Bundle>,
     pub jobs: Vec<Migration>,
     pub attachments: Vec<Attachment>,
+    pub backup_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +343,10 @@ fn split_parts(name: &str) -> Option<(&str, u32, u32)> {
     Some((prefix, index.parse().ok()?, total.parse().ok()?))
 }
 pub fn scan(root: &Path) -> Result<Scan> {
+    scan_excluding(root, None)
+}
+
+fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
     let canonical = root.canonicalize()?;
     let mut models = Vec::new();
     let mut warnings = Vec::new();
@@ -346,7 +355,10 @@ pub fn scan(root: &Path) -> Result<Scan> {
     for entry in WalkDir::new(&canonical)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        .filter_entry(|e| {
+            excluded != Some(e.path())
+                && (e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+        })
     {
         let entry = match entry {
             Ok(v) => v,
@@ -451,7 +463,7 @@ fn db(root: &Path) -> Result<Connection> {
         return fail("Catalog path is a symbolic link");
     }
     let connection = Connection::open(path)?;
-    connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS downloads(id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
     Ok(connection)
 }
 fn save_job(connection: &Connection, job: &Migration) -> Result<()> {
@@ -514,21 +526,6 @@ pub fn available_space(path: &Path) -> Option<u64> {
         }
     }
 }
-fn reclaim_estimate(source: &Path, bytes: u64) -> u64 {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        fs::metadata(source)
-            .ok()
-            .filter(|m| m.nlink() == 1)
-            .map_or(0, |m| (m.blocks() * 512).min(bytes))
-    }
-    #[cfg(windows)]
-    {
-        let _ = source;
-        bytes
-    }
-}
 fn lock_library(root: &Path) -> Result<File> {
     let path = root.join(".uma.lock");
     if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -575,7 +572,7 @@ pub fn catalog(library: &Path) -> Result<Catalog> {
     let jobs = statement
         .query_map([], |row| row.get::<_, String>(0))?
         .map(|r| Ok(serde_json::from_str(&r?)?))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<Migration>>>()?;
     let mut statement = connection.prepare("SELECT data FROM attachments ORDER BY rowid DESC")?;
     let attachments = statement
         .query_map([], |row| row.get::<_, String>(0))?
@@ -583,6 +580,7 @@ pub fn catalog(library: &Path) -> Result<Catalog> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Catalog {
         models,
+        backup_bytes: guided::backup_bytes(&jobs),
         jobs,
         attachments,
     })
@@ -590,8 +588,13 @@ pub fn catalog(library: &Path) -> Result<Catalog> {
 
 pub fn preview(library: &Path, model: &Bundle) -> Result<Migration> {
     let root = root_existing(library)?;
+    let actual = recheck_model(&root, model)?;
+    plan_migration(&root, actual, Vec::new())
+}
+
+fn recheck_model(root: &Path, model: &Bundle) -> Result<Bundle> {
     let source_root = model.root.canonicalize()?;
-    if source_root.starts_with(&root) || model.files.is_empty() {
+    if source_root.starts_with(root) || model.files.is_empty() {
         return fail("Select a nonempty model outside the library");
     }
     // Rebuild identity from on-disk files, never trust stale UI metadata.
@@ -629,53 +632,108 @@ pub fn preview(library: &Path, model: &Bundle) -> Result<Migration> {
     if actual.id != model.id {
         return fail("Model changed since scan; scan again");
     }
+    Ok(actual)
+}
+
+fn plan_migration(
+    root: &Path,
+    actual: Bundle,
+    copies: Vec<guided::ModelCopy>,
+) -> Result<Migration> {
     let id = uuid::Uuid::new_v4().to_string();
     let mut entries = Vec::new();
     let mut already = 0;
     let mut temporary = 0;
-    let mut potential = 0;
     let mut new_hashes = BTreeSet::new();
+    let mut stored = BTreeMap::new();
     let mut source_paths = BTreeSet::new();
-    for artifact in &actual.files {
-        if !safe_relative(&artifact.path) {
-            return fail("Invalid model path");
-        }
-        let source = path_inside(&source_root.join(&artifact.path), &boundary)?;
-        if source.starts_with(&root) {
-            return fail("Source resolves into the central library");
-        }
-        let destination = root.join("models").join(&actual.id).join(&artifact.path);
-        let object = root.join("objects").join(&artifact.hash);
-        if object.is_file() && verified(&object, &artifact.hash) {
-            already += artifact.bytes;
-            if source_paths.insert(source.clone())
-                && !same_file::is_same_file(&source, &object).unwrap_or(false)
-            {
-                potential += reclaim_estimate(&source, artifact.bytes);
+    let mut mappings = BTreeSet::new();
+    let mut verification = BTreeMap::<String, BTreeSet<PathBuf>>::new();
+    let guided = !copies.is_empty();
+    for (model, apps) in std::iter::once((&actual, &[][..]))
+        .filter(|_| !guided)
+        .chain(
+            copies
+                .iter()
+                .map(|copy| (&copy.model, copy.apps.as_slice())),
+        )
+    {
+        let boundary = model.source_boundary.as_deref().unwrap_or(&model.root);
+        for artifact in &model.files {
+            let source = path_inside(&model.root.join(&artifact.path), boundary)?;
+            if source.starts_with(root) {
+                return fail("Source resolves into the central library");
             }
-        } else if new_hashes.insert(artifact.hash.clone()) {
-            temporary += artifact.bytes;
+            if guided && !guided::same_volume(&source, root)? {
+                return fail("A source is on a different volume from the library; scan again");
+            }
+            for app in apps {
+                verification
+                    .entry(app.clone())
+                    .or_default()
+                    .insert(model.root.join(&artifact.path));
+            }
+            let target = if model.id == actual.id {
+                &artifact.path
+            } else {
+                &actual
+                    .files
+                    .iter()
+                    .find(|file| file.hash == artifact.hash)
+                    .ok_or("Copy has different content")?
+                    .path
+            };
+            let destination = root.join("models").join(&actual.id).join(target);
+            if !mappings.insert((source.clone(), destination.clone())) {
+                continue;
+            }
+            let object = root.join("objects").join(&artifact.hash);
+            let shared = *stored
+                .entry(&artifact.hash)
+                .or_insert_with(|| object.is_file() && verified(&object, &artifact.hash));
+            if shared {
+                already += artifact.bytes;
+            } else if new_hashes.insert(&artifact.hash) {
+                temporary += artifact.bytes;
+            }
+            if (guided || shared) && !same_file::is_same_file(&source, &object).unwrap_or(false) {
+                source_paths.insert(source.clone());
+            }
+            let backup = source.with_file_name(format!(".uma-{id}-{}", entries.len()));
+            entries.push(Mapping {
+                source,
+                destination,
+                backup,
+                hash: artifact.hash.clone(),
+                bytes: artifact.bytes,
+                state: "planned".into(),
+                replaced: false,
+            });
         }
-        let backup = source.with_file_name(format!(".uma-{id}-{}", entries.len()));
-        entries.push(Mapping {
-            source,
-            destination,
-            backup,
-            hash: artifact.hash.clone(),
-            bytes: artifact.bytes,
-            state: "planned".into(),
-            replaced: false,
-        });
     }
+    let potential = guided::estimate_release(&source_paths);
     let job = Migration {
         id,
-        root: root.clone(),
-        logical_bytes: actual.bytes,
+        root: root.to_owned(),
+        logical_bytes: entries.iter().map(|entry| entry.bytes).sum(),
         already_stored_bytes: already,
         temporary_bytes: temporary,
-        potential_reclaim_bytes: potential,
-        available_before: available_space(&root),
+        potential_reclaim_bytes: if guided {
+            potential.saturating_sub(temporary)
+        } else {
+            potential
+        },
+        available_before: available_space(root),
         available_after: None,
+        verification: verification
+            .into_iter()
+            .map(|(app, paths)| guided::Verification {
+                app,
+                paths,
+                confirmed: false,
+            })
+            .collect(),
+        allocation: Some(guided::Allocation::default()),
         model: actual,
         entries,
         state: "preview".into(),
@@ -755,6 +813,27 @@ pub fn apply(library: &Path, id: &str) -> Result<Migration> {
             "Insufficient free space for verified staging. Choose a larger library volume.",
         );
     }
+    if job.state == "preview" {
+        let sources: BTreeSet<_> = job.entries.iter().map(|entry| &entry.source).collect();
+        let mut statement = connection.prepare("SELECT data FROM jobs WHERE id <> ?1")?;
+        for row in statement.query_map([id], |row| row.get::<_, String>(0))? {
+            let other: Migration = serde_json::from_str(&row?)?;
+            if matches!(
+                other.state.as_str(),
+                "applying"
+                    | "awaiting_verification"
+                    | "finalizing"
+                    | "rolling_back"
+                    | "undoing_complete"
+            ) && other
+                .entries
+                .iter()
+                .any(|entry| sources.contains(&entry.source))
+            {
+                return fail("Finish the active migration for these model paths first");
+            }
+        }
+    }
     job.state = "applying".into();
     save_job(&connection, &job)?;
     for index in 0..job.entries.len() {
@@ -765,7 +844,24 @@ pub fn apply(library: &Path, id: &str) -> Result<Migration> {
         if !verified(&item.source, &item.hash) && !verified(&item.backup, &item.hash) {
             return fail("Original changed or disappeared; restore or rescan");
         }
+        let object = root.join("objects").join(&item.hash);
+        if !object.exists() && !item.destination.exists() {
+            if let Some(allocation) = &mut job.allocation {
+                allocation.staging_entry = Some(index);
+                save_job(&connection, &job)?;
+            }
+        }
         ensure_payload(&root, &item)?;
+        if let Some(allocation) = &mut job.allocation {
+            if allocation.staging_entry == Some(index) {
+                match guided::file_allocation(&object) {
+                    Some((bytes, _)) => allocation.staged_bytes += bytes,
+                    None => allocation.unavailable = true,
+                }
+                allocation.staging_entry = None;
+                save_job(&connection, &job)?;
+            }
+        }
         if !item.backup.exists()
             && same_file::is_same_file(&item.source, &item.destination).unwrap_or(false)
         {
@@ -808,7 +904,10 @@ pub fn apply(library: &Path, id: &str) -> Result<Migration> {
     }
     job.model.root = root.join("models").join(&job.model.id);
     job.model.source_boundary = Some(root.clone());
-    connection.execute("INSERT INTO models(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data", params![&job.model.id, serde_json::to_string(&job.model)?])?;
+    connection.execute(
+        "INSERT INTO models(id,data) VALUES (?1,?2) ON CONFLICT(id) DO NOTHING",
+        params![&job.model.id, serde_json::to_string(&job.model)?],
+    )?;
     job.state = "awaiting_verification".into();
     save_job(&connection, &job)?;
     Ok(job)
@@ -822,6 +921,20 @@ pub fn finalize(library: &Path, id: &str) -> Result<Migration> {
     if !matches!(job.state.as_str(), "awaiting_verification" | "finalizing") {
         return fail("Job is not ready for verified cleanup");
     }
+    if job.verification.iter().any(|check| !check.confirmed) {
+        return fail("Confirm successful inference in each application before releasing backups");
+    }
+    let sources: BTreeSet<_> = job.entries.iter().map(|entry| &entry.source).collect();
+    for path in job.verification.iter().flat_map(|check| &check.paths) {
+        if !path
+            .canonicalize()
+            .is_ok_and(|resolved| sources.contains(&resolved))
+        {
+            return fail(
+                "An application model path changed; restore the verified path before cleanup",
+            );
+        }
+    }
     for entry in &job.entries {
         if !same_file::is_same_file(&entry.destination, &entry.source).unwrap_or(false)
             || !verified(&entry.destination, &entry.hash)
@@ -832,12 +945,35 @@ pub fn finalize(library: &Path, id: &str) -> Result<Migration> {
     }
     job.state = "finalizing".into();
     save_job(&connection, &job)?;
-    for entry in &job.entries {
-        if entry.backup.exists() {
+    for index in 0..job.entries.len() {
+        let entry = &job.entries[index];
+        let backup_exists = entry.backup.try_exists()?;
+        if backup_exists {
             if !verified(&entry.backup, &entry.hash) {
                 return fail("Backup changed; cleanup stopped");
             }
+            if let Some(allocation) = &mut job.allocation {
+                let bytes = match guided::file_allocation(&entry.backup) {
+                    Some((bytes, 1)) => bytes,
+                    Some(_) => 0,
+                    None => {
+                        allocation.unavailable = true;
+                        0
+                    }
+                };
+                allocation.pending_removal = Some((index, bytes));
+                save_job(&connection, &job)?;
+            }
             fs::remove_file(&entry.backup)?;
+        }
+        if let Some(allocation) = &mut job.allocation {
+            if let Some((pending_index, bytes)) = allocation.pending_removal {
+                if pending_index == index {
+                    allocation.released_bytes += bytes;
+                    allocation.pending_removal = None;
+                    save_job(&connection, &job)?;
+                }
+            }
         }
     }
     job.available_after = available_space(&root);
@@ -1018,6 +1154,9 @@ pub fn compatibility(format: &Format) -> BTreeMap<String, String> {
 
 pub mod companion;
 pub mod download;
+pub mod guided;
+mod health;
+pub use health::{inspect_health, inspect_model_health, repair_reference, Health, ReferenceRepair};
 
 fn store_attachment(connection: &Connection, attachment: &Attachment) -> Result<()> {
     connection.execute("INSERT INTO attachments(id,data) VALUES (?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![&attachment.id,serde_json::to_string(attachment)?])?;
@@ -1168,59 +1307,4 @@ pub fn detach(library: &Path, id: &str) -> Result<Attachment> {
     attachment.state = "detached".into();
     store_attachment(&connection, &attachment)?;
     Ok(attachment)
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct Health {
-    pub model_id: String,
-    pub name: String,
-    pub healthy: bool,
-    pub issues: Vec<String>,
-}
-pub fn inspect_health(library: &Path) -> Result<Vec<Health>> {
-    let root = root_existing(library)?;
-    let catalog = catalog(&root)?;
-    let mut health = Vec::new();
-    for model in catalog.models {
-        let mut issues = Vec::new();
-        for file in &model.files {
-            let path = model.root.join(&file.path);
-            if path_inside(&path, &root).is_err() || !verified(&path, &file.hash) {
-                issues.push(format!("Missing or changed payload: {}", path.display()));
-            }
-        }
-        for reference in catalog
-            .attachments
-            .iter()
-            .filter(|a| a.model_id == model.id && a.state == "attached")
-        {
-            for file in &reference.entries {
-                if !same_file::is_same_file(&file.shared, &file.target).unwrap_or(false) {
-                    issues.push(format!(
-                        "Missing or changed reference: {}",
-                        file.target.display()
-                    ));
-                }
-            }
-        }
-        for job in catalog.jobs.iter().filter(|j| {
-            j.model.id == model.id
-                && matches!(j.state.as_str(), "complete" | "awaiting_verification")
-        }) {
-            for entry in &job.entries {
-                if !same_file::is_same_file(&entry.destination, &entry.source).unwrap_or(false) {
-                    issues.push(format!(
-                        "Missing or changed migrated reference: {}",
-                        entry.source.display()
-                    ));
-                }
-            }
-        }
-        health.push(Health {
-            model_id: model.id,
-            name: model.name,
-            healthy: issues.is_empty(),
-            issues,
-        });
-    }
-    Ok(health)
 }

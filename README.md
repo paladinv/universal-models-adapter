@@ -6,11 +6,16 @@ A local model library for macOS and Windows, with an iOS 17+ and Android compani
 
 ## Desktop workflow
 
-1. Choose a dedicated central library folder on a filesystem that supports hard links. Use APFS on macOS or NTFS on Windows for migration within a single volume.
-2. Quit applications that may write or replace the model files. Scan a model folder, a supported application’s existing folder, or a Hugging Face cache root. For a new download, open **Models → Download model** and inspect the repository, immutable revision, files, sizes, and license.
-3. Select **Preview** on a discovered model. Review the staging requirement and estimated duplicate space eligible for reclaim. Approve the migration to link the original paths to verified central files while retaining recoverable originals.
-4. Open each affected application and generate a response with the model. Confirm successful inference in **Migration history** to release the originals. **Undo** restores independent copies when space permits. The central copy stays available.
-5. To connect another application, use the central file or bundle path directly. For a compatible engine model folder, **Share with app** creates a managed reference. Use **Verify library** to check file integrity and **Repair / resume** to rebuild a missing managed reference.
+1. Choose a dedicated central library folder on the same volume as the copies you want to share. Use APFS on macOS or NTFS on Windows.
+2. Open **Overview → Find duplicate models**. Select detected app folders or add folders used by other apps. Results group byte-identical bundles, show which locations are on the library volume, and rank groups by estimated space recovered. Use **Scan folder** for a single model or **Models → Download model** for Hugging Face.
+3. Quit affected apps before staging a migration. Open **Preview migration** to review the participating app paths, staging space, and estimated recovery. Staging links the original paths to verified central files and keeps the independent originals as recovery backups.
+4. Reopen each affected app and generate a short response using the model at its original location. In **Migration history → Verify apps**, save the result for each app, then select **Release backups**. **Undo** restores independent copies when space permits. The central copy stays available.
+5. Check **Disk space recovered** on Overview and the result in Migration history. Recovery is the allocated bytes released from the last hard links to the originals, minus the allocation of newly created shared payloads. Filesystem snapshots and cloned extents can affect the change in volume free space.
+6. To connect another app, use the central model path directly or choose **Share with app**. Open **Models → Verify library** to see missing or changed library files and broken app references grouped by model. Use **Repair** next to a missing reference to rebuild it from the verified library file. The results also show paths that need attention before a repair can run.
+
+### Downloads & Activity
+
+Open **Downloads & Activity** to see transfer progress, the current file, and how many files have been verified. If the app closes during a download, reopen the same library and select **Retry download**. The retry uses the original revision, rechecks completed files on disk, and resumes partial files when their final checksum can be verified. Enter a new access token when prompted for a gated repository.
 
 ### Engine compatibility
 

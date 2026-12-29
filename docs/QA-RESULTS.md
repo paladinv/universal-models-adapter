@@ -33,9 +33,9 @@ CARGO_HOME="$PWD/.build/cargo" CARGO_TARGET_DIR="$PWD/.build/rust" TMPDIR="$PWD/
   companion_tls_pairing_request_and_revocation -- --ignored --nocapture
 ```
 
-The browser GUI test is `qa/desktop-ui.mjs`. With Playwright and Chromium installed, provide `PLAYWRIGHT_MODULE` if Playwright is outside the project and run the script with Node.js. The screenshot directory is `.build/output/playwright`.
+The browser GUI test is `qa/desktop-ui.mjs`. With Playwright and Chromium installed, provide `PLAYWRIGHT_MODULE` if Playwright is outside the project and run the script with Node.js. Set `CHROMIUM_EXECUTABLE` to use an existing Chromium binary. The screenshot directory is `.build/output/playwright`.
 
-The real-engine test is `real_engines_generate_from_shared_download` in `desktop/src-tauri/tests/workflows.rs`. Set `UMA_LLAMA_COMPLETION` and `UMA_KOBOLDCPP` to trusted engine executables, and run it with the same workspace-scoped Cargo settings as the TLS test. It requires access to Hugging Face and uses a disposable workspace library.
+The real-engine test is `real_engines_generate_from_shared_download` in `desktop/src-tauri/tests/workflows.rs`. Set `UMA_LLAMA_COMPLETION` and `UMA_KOBOLDCPP` to trusted engine executables, and run it with the same workspace-scoped Cargo settings as the TLS test. It uses a disposable workspace library and can run offline with `UMA_GGUF_FIXTURE` pointing to a local GGUF file. With the local tiny-llamas fixture, the grouped migration let both engines generate from one shared payload and recorded 19,079,168 bytes of net model-file allocation recovered after both app confirmations.
 
 ## Mobile transfer and engine follow-up
 

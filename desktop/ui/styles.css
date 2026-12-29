@@ -537,3 +537,89 @@ dialog::backdrop {
 .spaced-stack {
   margin-top: 14px;
 }
+
+.fields .check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+}
+.check-row input {
+  width: auto;
+  flex-shrink: 0;
+  margin: 2px 0 0;
+  accent-color: var(--mint);
+}
+.check-row small,
+.copy-list small {
+  display: block;
+  margin-top: 4px;
+}
+.duplicate-group {
+  padding: 8px 0 16px;
+  border-top: 1px solid var(--border);
+}
+.copy-list {
+  padding-left: 22px;
+}
+.copy-list li {
+  padding: 5px 0;
+}
+.copy-list .badge {
+  margin-top: 5px;
+}
+
+.download-job {
+  padding: 17px 0;
+  border-top: 1px solid var(--border);
+}
+.download-job p,
+.download-job small {
+  overflow-wrap: anywhere;
+}
+.download-job progress {
+  display: block;
+  width: min(100%, 520px);
+  height: 0.7rem;
+  margin-bottom: 7px;
+  accent-color: var(--mint);
+}
+.download-job .actions {
+  margin-top: 10px;
+}
+.download-job .download-error {
+  color: #fbcac0;
+  margin-top: 6px;
+}
+
+.integrity-model {
+  padding-top: 15px;
+  margin-top: 14px;
+  border-top: 1px solid var(--border);
+}
+.integrity-model h3 {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.integrity-issue {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 0;
+}
+.integrity-issue div {
+  min-width: 0;
+}
+.integrity-issue small {
+  display: block;
+  margin-top: 4px;
+}
+#integrity-status:not(:empty) {
+  margin-bottom: 10px;
+  color: var(--mint);
+  overflow-wrap: anywhere;
+}
+#integrity-status.integrity-error {
+  color: #fbcac0;
+}
