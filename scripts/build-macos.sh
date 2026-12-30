@@ -32,4 +32,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 </dict></plist>
 PLIST
 plutil -lint "$APP/Contents/Info.plist"
+# Rebuilding replaces the executable inside a previously signed local bundle.
+# Refresh its development signature so macOS can launch the updated app.
+codesign --force --sign - "$APP"
 printf 'Built local application: %s\n' "$APP"

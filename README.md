@@ -17,6 +17,8 @@ A local model library for macOS and Windows, with an iOS 17+ and Android compani
 
 Open **Optimize models** to scan LM Studio, Ollama, Unsloth, Hugging Face caches, and custom folders. App installation evidence is shown separately from model folders. Choose the scan roots, then select **Scan and suggest plan**.
 
+The scan roots form a saved list shared with **Scan folders** and duplicate discovery. Add multiple folders, edit labels, deselect or remove entries; the list persists across launches. The **Use your models across apps** table suggests compatible sharing for unique models as well as duplicates and selects required centralization with each target. Actions show progress bars, with measured file progress when available and indeterminate progress for external tools that do not report a total.
+
 The saved plan includes unique models, exact duplicates, existing central models, optional sharing actions, conversion presets, adapter merging, and isolated tool setup. Adjust action selections, destinations, target apps, and presets, then **Save adjustments**. The preview separates central staging, derived variants, temporary working space, and recovery available after backup cleanup. Existing shared backing files count once.
 
 Select **Review and execute** after affected models finish saving and are unloaded. Plans preserve progress and support pause, resume, and source-reference rollback. Record actual inference in each affected app; test image or audio inputs for multimodal outputs. **Release recovery backups** remains a separate action. Originals stay by default; optional retirement applies only to eligible independent source exports after the derived variant is verified.

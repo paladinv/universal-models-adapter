@@ -1,8 +1,6 @@
 "use strict";
 const $ = (s) => document.querySelector(s);
-const invoke = (command, args = {}) =>
-  window.__TAURI__?.core.invoke(command, args) ??
-  Promise.reject(new Error("Open the packaged desktop app to access files."));
+const invoke = invokeWithProgress;
 const state = {
   page: "overview",
   unsloth: null,
@@ -205,18 +203,33 @@ async function chooseLibrary() {
   }
 }
 async function scanFolder(root, app = "") {
-  const folder = root || (await pick("Choose a folder containing AI models"));
-  if (!folder) return;
-  notice("Scanning model files. Large model hashes may take several minutes.");
-  const result = await invoke("scan_models", { path: folder });
-  state.scan = result.models;
-  state.scanApp = app;
-  state.warnings = result.warnings;
-  state.page = "library";
-  notice(
-    `Found ${result.models.length} model bundle${result.models.length === 1 ? "" : "s"}. Review the results before migration.`,
-  );
+  if (!root) return chooseScanFolders("models");
+  addScanFolders([{ path: root, app: app || "Custom folder", selected: true }]);
+  return scanModelFolders([{ path: root, app }]);
 }
+async function scanModelFolders(folders) {
+  const roots = [...new Set(folders.map((f) => f.path))];
+  if (!roots.length) throw new Error("Add or select at least one folder.");
+  const models = new Map();
+  const warnings = [];
+  for (let i = 0; i < roots.length; i++) {
+    notice(`Scanning folder ${i + 1} of ${roots.length}. Large model hashes may take several minutes.`);
+    try {
+      const result = await invoke("scan_models", { path: roots[i] });
+      result.models.forEach((m) => models.set(`${m.root}/${m.id}`, m));
+      warnings.push(...result.warnings);
+    } catch (error) {
+      warnings.push(`${roots[i]}: ${error}`);
+    }
+  }
+  state.scan = [...models.values()];
+  const apps = [...new Set(folders.map((f) => f.app).filter(Boolean))];
+  state.scanApp = apps.length === 1 ? apps[0] : "";
+  state.warnings = warnings;
+  state.page = "library";
+  notice(`Found ${state.scan.length} model bundles across ${roots.length} folders. Review the results before migration.`);
+}
+
 function modal(markup, confirm, action) {
   $("#dialog-content").innerHTML = markup;
   $("#confirm-dialog").textContent = confirm;
@@ -251,7 +264,7 @@ function overview() {
       ? "Measured completed migrations only"
       : "Net file allocation from completed migrations";
   const recovery = net < 0 ? `+${size(-net)} used` : size(net);
-  return `<article class="panel hero"><img src="logo.svg" alt=""><div><h2>${state.library ? "Find duplicate models" : "Choose a library folder"}</h2><p>${state.library ? "Scan your app folders, compare identical copies, and preview what you can recover." : "Choose a folder on the same volume as your models so your apps can share verified files."}</p>${state.library ? button("find-duplicates", "Find duplicate models", "primary") : button("choose-library", "Choose library", "primary")}</div></article>
+  return `<article class="panel hero"><img src="logo.svg" alt=""><div><h2>${state.library ? "Centralize and share your models" : "Choose a library folder"}</h2><p>${state.library ? "Scan your app folders, share compatible models across apps, and recover space from identical copies." : "Choose one central folder for your models, then build a saved list of app and custom folders to scan."}</p>${state.library ? button("find-duplicates", "Find duplicate models", "primary") : button("choose-library", "Choose library", "primary")}</div></article>
     <article class="panel"><div class="panel-header"><div><h2>Optimize existing models</h2><p>Scan LM Studio, Ollama, Unsloth, and Hugging Face caches. Review a plan to centralize, share, or convert models.</p></div>${button("optimize-existing", "Scan apps and plan", "primary")}</div></article>
     <div class="metrics"><article class="card"><div class="label">Disk space recovered</div><div class="metric mint">${complete.length && !measured.length ? "Unavailable" : recovery}</div><small>${coverage}</small></article><article class="card"><div class="label">Recovery backups</div><div class="metric">${size(state.catalog.backup_bytes)}</div><small>Allocated to retained originals</small></article><article class="card"><div class="label">Managed models</div><div class="metric">${state.catalog.models.length}</div><small>${size(stored)} logical bundle size</small></article></div>
     <article class="panel"><div class="panel-header"><h2>Migrations awaiting action</h2>${button("view-jobs", "View history")}</div>${
@@ -274,61 +287,29 @@ function netSavings(job) {
   return job.allocation.released_bytes - job.allocation.staged_bytes;
 }
 
-async function chooseScanFolders() {
-  const detected = state.engines
-    .filter((engine) => engine.detected)
-    .flatMap((engine) =>
-      (engine.scan_roots?.length ? engine.scan_roots : [engine.root]).map(
-        (root) => ({ ...engine, root }),
-      ),
-    );
+async function chooseScanFolders(mode = "duplicates") {
+  seedScanFolders(detectedScanFolders());
   modal(
-    `<h2>Choose folders to scan</h2><p>Select the apps that use these folders. Add a folder for any app that opens models directly.</p><div class="fields" id="scan-folders">${detected
-      .map(
-        (engine) =>
-          `<label class="check-row"><input type="checkbox" data-folder="${esc(engine.root)}" value="${esc(engine.name)}" checked><span><strong>${esc(engine.name)}</strong><small>${esc(engine.root)}</small></span></label>`,
-      )
-      .join(
-        "",
-      )}</div><div class="fields"><label>App or runtime for an additional folder<input id="custom-scan-app" list="scan-app-suggestions"></label><datalist id="scan-app-suggestions">${state.engines.map((engine) => `<option value="${esc(engine.name)}"></option>`).join("")}</datalist><div>${button("add-scan-folder", "Add folder")}</div></div>`,
-    "Scan for duplicates",
+    `<h2>Choose folders to scan</h2><p>Build a saved list of model folders for all your apps.</p><div id="scan-folders">${scanFolderListMarkup()}</div><div class="actions">${button("add-scan-folder", "Add folder")}${button("add-detected-folders", "Add detected folders")}</div>`,
+    mode === "models" ? "Scan selected folders" : "Scan for duplicates",
     async () => {
-      const folders = [
-        ...document.querySelectorAll("#scan-folders input:checked"),
-      ].map((field) => ({ path: field.dataset.folder, app: field.value }));
-      notice(
-        "Scanning for identical model files. Large folders may take several minutes.",
-      );
-      state.duplicates = await invoke("scan_duplicates", {
-        library: state.library,
-        folders,
-      });
+      const folders = selectedScanFolders();
+      if (!folders.length) throw new Error("Add or select at least one source folder.");
+      if (mode === "models") return scanModelFolders(folders);
+      notice("Scanning for identical model files. Large folders may take several minutes.");
+      state.duplicates = await invoke("scan_duplicates", { library: state.library, folders });
       state.page = "duplicates";
       notice("");
     },
   );
-  const updateScanButton = () => {
-    $("#confirm-dialog").disabled = !$("#scan-folders input:checked");
+  const update = (redraw = false) => {
+    if (redraw) $("#scan-folders").innerHTML = scanFolderListMarkup();
+    wireScanFolderList($("#scan-folders"), update);
+    $("#confirm-dialog").disabled = !selectedScanFolders().length;
   };
-  $("#scan-folders").onchange = updateScanButton;
-  $("#add-scan-folder").onclick = () =>
-    run(async () => {
-      const input = $("#custom-scan-app");
-      const app = input.value.trim();
-      if (!app) {
-        input.focus();
-        return;
-      }
-      const path = await pick("Choose a folder containing AI models");
-      if (!path) return;
-      $("#scan-folders").insertAdjacentHTML(
-        "beforeend",
-        `<label class="check-row"><input type="checkbox" data-folder="${esc(path)}" value="${esc(app)}" checked><span><strong>${esc(app)}</strong><small>${esc(path)}</small></span></label>`,
-      );
-      updateScanButton();
-      $("#add-scan-folder").focus();
-    });
-  updateScanButton();
+  $("#add-scan-folder").onclick = () => run(async () => { await addPickedScanFolders(); update(true); });
+  $("#add-detected-folders").onclick = () => { addScanFolders(detectedScanFolders()); update(true); };
+  update();
 }
 
 function chooseApplication(action) {
@@ -1781,4 +1762,18 @@ document
   .forEach((b) => (b.onclick = () => navigate(b.dataset.page)));
 $("#scan-button").onclick = () => run(() => scanFolder());
 render();
-run(refresh);
+run(async () => {
+  // Older test hosts do not implement this optional launch command.
+  const plan = await invoke("optimization_launch_review").catch(() => null);
+  if (plan) {
+    state.library = plan.library;
+    state.page = "optimization";
+    optimizationState.library = plan.library;
+    optimizationState.plan = plan;
+    optimizationState.apps = plan.apps;
+    optimizationState.reviewOnly = true;
+    seedScanFolders(plan.folders.map((f) => ({ ...f, apps: [f.app], selected: true })));
+    optimizationState.folders = scanFoldersState.items;
+  }
+  await refresh();
+});

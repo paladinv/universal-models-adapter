@@ -18,22 +18,75 @@ struct Remote(Mutex<Option<uma_core::companion::Companion>>);
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
+fn progress_observer(app: tauri::AppHandle, token: Option<String>) -> uma_core::progress::Observer {
+    use tauri::Emitter;
+    uma_core::progress::observe(move |event| {
+        let _ = app.emit(
+            "uma-progress",
+            serde_json::json!({"token":token,"progress":event}),
+        );
+    })
+}
 #[tauri::command]
-async fn scan_models(path: PathBuf) -> Result<Scan, String> {
-    tauri::async_runtime::spawn_blocking(move || uma_core::scan(&path).map_err(error))
-        .await
-        .map_err(error)?
+async fn scan_models(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
+    path: PathBuf,
+) -> Result<Scan, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
+        uma_core::scan(&path).map_err(error)
+    })
+    .await
+    .map_err(error)?
 }
 #[tauri::command]
 fn detect_engines() -> Vec<Engine> {
     uma_core::engines()
 }
+// Open a saved scan for review without enabling model-changing operations.
+fn review_launch() -> Option<(PathBuf, String)> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.len() == 3 && args[0] == "--review-plan" {
+        Some((PathBuf::from(&args[1]), args[2].clone()))
+    } else {
+        None
+    }
+}
+#[tauri::command]
+async fn optimization_launch_review() -> Result<Option<uma_core::optimization::Plan>, String> {
+    let Some((library, id)) = review_launch() else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::optimization::load(&library, &id)
+            .map(Some)
+            .map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
 #[tauri::command]
 async fn optimization_command(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     request: uma_core::optimization::Request,
     task: State<'_, OptimizationTask>,
 ) -> Result<serde_json::Value, String> {
+    if review_launch().is_some()
+        && !matches!(
+            &request,
+            uma_core::optimization::Request::Discover
+                | uma_core::optimization::Request::Scan { .. }
+                | uma_core::optimization::Request::List
+                | uma_core::optimization::Request::Get { .. }
+                | uma_core::optimization::Request::Details { .. }
+                | uma_core::optimization::Request::Edit { .. }
+        )
+    {
+        return Err("This window is for scanning and plan review only. Choose a permanent central library and reopen UMA normally before executing model-changing actions.".into());
+    }
     let executing = matches!(&request, uma_core::optimization::Request::Execute { .. });
     let cancel = Arc::new(AtomicBool::new(false));
     if executing {
@@ -44,6 +97,18 @@ async fn optimization_command(
         *active = Some(cancel.clone());
     }
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
+        let action_id = match &request {
+            uma_core::optimization::Request::Verify { action_id, .. }
+            | uma_core::optimization::Request::Cleanup { action_id, .. }
+            | uma_core::optimization::Request::Rollback { action_id, .. }
+            | uma_core::optimization::Request::DiscardStaging { action_id, .. } => {
+                Some(action_id.clone())
+            }
+            _ => None,
+        };
+        let _action = action_id.as_deref().map(uma_core::progress::action);
+        uma_core::progress::phase("Preparing model operation");
         uma_core::optimization::dispatch(&library, request, &cancel).map_err(error)
     })
     .await;
@@ -62,10 +127,13 @@ fn optimization_stop(task: State<'_, OptimizationTask>) -> Result<bool, String> 
 }
 #[tauri::command]
 async fn unsloth_command(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     request: uma_core::unsloth::Request,
 ) -> Result<serde_json::Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         uma_core::unsloth::dispatch(&library, request).map_err(error)
     })
     .await
@@ -83,18 +151,27 @@ async fn library_catalog(library: PathBuf) -> Result<Catalog, String> {
 }
 #[tauri::command]
 async fn scan_duplicates(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     folders: Vec<ScanFolder>,
 ) -> Result<DuplicateScan, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         uma_core::guided::find_duplicates(&library, &folders).map_err(error)
     })
     .await
     .map_err(error)?
 }
 #[tauri::command]
-async fn preview_migration(library: PathBuf, copies: Vec<ModelCopy>) -> Result<Migration, String> {
+async fn preview_migration(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
+    library: PathBuf,
+    copies: Vec<ModelCopy>,
+) -> Result<Migration, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         uma_core::guided::preview_copies(&library, copies).map_err(error)
     })
     .await
@@ -102,11 +179,14 @@ async fn preview_migration(library: PathBuf, copies: Vec<ModelCopy>) -> Result<M
 }
 #[tauri::command]
 async fn record_verification(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     id: String,
     confirmed: Vec<usize>,
 ) -> Result<Migration, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         uma_core::guided::record_verification(&library, &id, &confirmed).map_err(error)
     })
     .await
@@ -115,12 +195,14 @@ async fn record_verification(
 #[tauri::command]
 async fn execute_job(
     app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     id: String,
     action: String,
 ) -> Result<Migration, String> {
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app.clone(), progress_id);
         let state: State<Jobs> = app.state();
         let _guard = state.0.lock().map_err(error)?;
         match &action[..] {
@@ -210,11 +292,14 @@ async fn approve_remote(app: tauri::AppHandle, id: String, approve: bool) -> Res
 }
 #[tauri::command]
 async fn preview_attachment(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     model_id: String,
     destination: PathBuf,
 ) -> Result<uma_core::Attachment, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         uma_core::plan_attachment(&library, &model_id, &destination).map_err(error)
     })
     .await
@@ -223,12 +308,14 @@ async fn preview_attachment(
 #[tauri::command]
 async fn attachment_action(
     app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     id: String,
     action: String,
 ) -> Result<uma_core::Attachment, String> {
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app.clone(), progress_id);
         let jobs: State<Jobs> = app.state();
         let _guard = jobs.0.lock().map_err(error)?;
         match action.as_str() {
@@ -243,10 +330,13 @@ async fn attachment_action(
 }
 #[tauri::command]
 async fn check_health(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     model_id: Option<String>,
 ) -> Result<Vec<uma_core::Health>, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         match model_id {
             Some(id) => uma_core::inspect_model_health(&library, &id).map(|model| vec![model]),
             None => uma_core::inspect_health(&library),
@@ -258,10 +348,13 @@ async fn check_health(
 }
 #[tauri::command]
 async fn repair_reference(
+    app: tauri::AppHandle,
+    progress_id: Option<String>,
     library: PathBuf,
     repair: uma_core::ReferenceRepair,
 ) -> Result<uma_core::Health, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _observer = progress_observer(app, progress_id);
         uma_core::repair_reference(&library, &repair).map_err(error)
     })
     .await
@@ -458,6 +551,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             scan_models,
             detect_engines,
+            optimization_launch_review,
             optimization_command,
             optimization_stop,
             unsloth_command,

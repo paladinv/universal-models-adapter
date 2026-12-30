@@ -45,6 +45,23 @@ fn safetensors(path: &Path) {
 }
 
 #[test]
+fn tokenizer_only_gguf_is_not_offered_as_an_inference_model() {
+    let f = Fixture::new();
+    let root = f.dir("converter-tools");
+    let path = root.join("ggml-vocab-llama.gguf");
+    let mut bytes = b"GGUF".to_vec();
+    bytes.extend(3u32.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend(0u64.to_le_bytes());
+    bytes.extend([0; 64]);
+    fs::write(&path, &bytes).unwrap();
+    let result = scan(&root).unwrap();
+    assert!(result.models.is_empty());
+    assert!(result.warnings.iter().any(|w| w.contains("tokenizer-only")));
+    assert_eq!(fs::read(path).unwrap(), bytes);
+}
+
+#[test]
 fn guided_migration_preserves_source_and_releases_only_verified_duplicates() {
     let f = Fixture::new();
     let a = f.dir("lmstudio").join("model.gguf");

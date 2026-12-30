@@ -1008,7 +1008,7 @@ dialog::backdrop {
 }
 .opt-folder {
   display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(150px, 1fr);
+  grid-template-columns: minmax(0, 2fr) minmax(150px, 1fr) auto;
   align-items: center;
   gap: 16px;
   border-bottom: 1px solid var(--border, #30394b);
@@ -1062,4 +1062,44 @@ dialog::backdrop {
 .opt-action .row {
   padding-top: 0;
   border-bottom: 0;
+}
+#action-progress {
+  margin-bottom: 20px;
+  padding: 14px 18px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.operation-progress {
+  min-width: 0;
+  margin: 10px 0;
+}
+.operation-progress .row {
+  align-items: flex-start;
+  gap: 12px;
+  padding: 0 0 6px;
+  border: 0;
+}
+.operation-progress .row > span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.operation-progress progress {
+  display: block;
+  width: 100%;
+  height: 0.7rem;
+  accent-color: var(--mint);
+}
+.operation-progress.has-error progress { accent-color: #ef8585; }
+.scan-folder-list .check-row,
+table[aria-label="Model sharing opportunities"] .check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+table[aria-label="Model sharing opportunities"] td { min-width: 150px; }
+table[aria-label="Model sharing opportunities"] td:first-child {
+  min-width: 220px;
+  max-width: 320px;
+  overflow-wrap: anywhere;
 }

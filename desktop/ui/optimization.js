@@ -1,7 +1,7 @@
 /* Existing-model discovery, editable plans and persisted execution. */
 const optimizationState = {
   apps: null,
-  folders: [],
+  folders: scanFoldersState.items,
   plans: [],
   plan: null,
   running: false,
@@ -9,6 +9,9 @@ const optimizationState = {
   loading: false,
   timer: null,
   library: null,
+  reviewOnly: false,
+  actionProgress: {},
+  foldersOpen: null,
 };
 const optimizationCall = (action, fields = {}) =>
   invoke("optimization_command", {
@@ -28,10 +31,11 @@ function optimization() {
   const o = optimizationState;
   const plan = o.plan;
   return `<div class="opt-steps" aria-label="Optimization workflow"><span>1 · Scan</span><span>2 · Review and adjust</span><span>3 · Execute</span><span>4 · Verify</span><span>5 · Optional cleanup</span></div>
+  ${o.reviewOnly ? '<article class="panel"><h2>Review only · execution disabled</h2><p>This scan uses a temporary preview library. Review the inventory and suggested actions, then choose a permanent central folder before execution. Originals have not been changed. Reopen UMA normally to choose the destination and scan again.</p></article>' : ''}
   <article class="panel"><div class="panel-header"><div><h2>Make the most of models you already have</h2><p>Find copies, centralize compatible files, and share models across your apps. Conversion and adapter merging are optional.</p></div>${button("opt-discover", o.loading ? "Checking apps…" : "Refresh apps")}</div>
   ${!state.library ? `<p>Choose one central library folder, including an external drive. The preview will account for transfers between drives.</p>${button("choose-library", "Choose central library", "primary")}` : `<p class="path">Central library: ${esc(state.library)}</p>`}
   <div class="opt-app-grid">${(o.apps || []).map((app) => `<div class="card"><strong>${esc(app.name)}</strong> ${badge(app.installed ? "Installation found" : app.id === "huggingface" ? "Cache source" : "Installation unconfirmed", app.installed ? "good" : "muted")}<small>${esc(app.evidence.join(" · ") || "A model folder alone does not establish app installation.")}</small>${app.folders.map((f) => `<small class="path">${esc(f.path)} · ${f.exists ? "Folder found" : "Folder unavailable"}</small>`).join("")}</div>`).join("") || "<p>Checking installed apps and known stores…</p>"}</div>
-  <details ${plan ? "" : "open"}><summary>Folders to scan</summary><div class="stack spaced-stack">${o.folders.map((f, i) => `<div class="opt-folder"><label class="check-row"><input type="checkbox" data-opt-folder="${i}" ${f.selected ? "checked" : ""} ${o.running ? "disabled" : ""}><span class="path">${esc(f.path)}</span></label><label>App or source label<input data-opt-folder-label="${i}" value="${esc(f.app)}" ${o.running ? "disabled" : ""}></label></div>`).join("") || "<p>No model folders found. Add a custom folder.</p>"}</div><div class="actions spaced-stack">${button("opt-add-folder", "Add custom folder")}${button("opt-scan", "Scan and suggest plan", "primary")}</div><p>Scanning reads model files and hashes. Source files are changed only after you review and execute a plan.</p></details>
+  <details id="opt-folders" ${(o.foldersOpen ?? !plan) ? "open" : ""}><summary>Folders to scan</summary>${scanFolderListMarkup(o.running || state.busy)}<div class="actions spaced-stack">${button("opt-add-folder", "Add custom folder")}${button("opt-add-detected", "Add detected folders")}${button("opt-scan", "Scan and suggest plan", "primary")}</div><p>Scanning reads model files and hashes. Source files are changed only after you review and execute a plan.</p></details>
   ${o.plans.length ? `<div class="fields spaced-stack"><label>Saved plans<select id="opt-saved"><option value="">Choose a saved plan</option>${o.plans.map((p) => `<option value="${esc(p.id)}" ${plan?.id === p.id ? "selected" : ""}>${esc(new Date(p.created * 1000).toLocaleString())} · ${esc(p.state.replaceAll("_", " "))} · ${p.actions} actions</option>`).join("")}</select></label>${button("opt-load", "Load plan")}</div>` : ""}</article>
   ${plan ? optimizationPlan(plan) : ""}`;
 }
@@ -45,7 +49,8 @@ function optimizationPlan(plan) {
     (a) => a.selected && a.state !== "rolled_back",
   );
   const setup = plan.actions.filter((a) => a.kind === "setup");
-  return `<article class="panel"><div class="panel-header"><div><h2>Your suggested action plan</h2><p>${selected.length} selected actions · ${esc(plan.state.replaceAll("_", " "))}${o.dirty ? " · Unsaved adjustments" : " · Saved"}</p></div><div class="actions">${button("opt-save", "Save adjustments")}${o.running ? button("opt-stop", "Pause execution", "primary") : button("opt-execute", "Review and execute", "primary")}</div></div>
+  return `<article class="panel"><div class="panel-header"><div><h2>Your suggested action plan</h2><p>${selected.length} selected actions · ${esc(plan.state.replaceAll("_", " "))}${o.dirty ? " · Unsaved adjustments" : " · Saved"}</p></div><div class="actions">${button("opt-save", "Save adjustments")}${o.reviewOnly ? badge("Execution disabled", "muted") : o.running ? button("opt-stop", "Pause execution", "primary") : button("opt-execute", "Review and execute", "primary")}</div></div>
+  <div data-opt-overall-progress>${optimizationOverallProgress(plan)}</div>
   <div class="metrics"><div class="card"><div class="label">Recovery after backup cleanup</div><div class="metric mint">${size(e.recoverable_after_cleanup)}</div><small>Estimated; excludes added derived variants</small></div><div class="card"><div class="label">New central staging</div><div class="metric">${size(e.staging_bytes)}</div><small>${size(e.available_bytes)} currently available</small></div><div class="card"><div class="label">Added derived variants</div><div class="metric">~${size(e.derived_bytes_estimate)}</div><small>Up to ~${size(e.conversion_working_bytes_estimate)} conversion working space</small></div></div>
   <p>Estimated net change after cleanup: ${size(Math.abs(net))} ${net < 0 ? "additional storage" : "recovered"}.</p>${e.native_copy_bytes_estimate ? `<p>Selected native app imports may add up to ~${size(e.native_copy_bytes_estimate)} in app-managed copies; included in the net estimate.</p>` : ""}<p>${esc(e.note)}</p>${plan.warnings.length ? `<details><summary>${plan.warnings.length} scan notes</summary><ul>${plan.warnings.map((w) => `<li>${esc(w)}</li>`).join("")}</ul></details>` : ""}
   <details class="spaced-stack"><summary>Conversion tools and optional managed setup</summary><p>Use your installed environments or select a setup action. Setup can download several GB and may require build tools. Managed environments stay separate from your apps; resolved versions are recorded.</p><div class="fields">${[
@@ -61,6 +66,7 @@ function optimizationPlan(plan) {
     .join(
       "",
     )}</div>${setup.map(optimizationAction).join("")}</details></article>
+  ${optimizationSharing(plan)}
   ${plan.models
     .map((model) => {
       const b = model.central || model.copies[0]?.model;
@@ -84,6 +90,59 @@ function optimizationPlan(plan) {
     .join("")}
   ${!plan.models.length && !plan.adapters.length ? empty("No complete models found", "Review scan notes, check app settings, or add the folder holding your downloaded models.") : ""}`;
 }
+function optimizationOverallProgress(plan) {
+  const selected = plan.actions.filter((a) => a.selected && a.state !== "rolled_back");
+  if (!selected.length) return "";
+  const processed = selected.filter((a) => ["complete", "awaiting_verification", "awaiting_setup", "failed", "blocked", "interrupted"].includes(a.state)).length;
+  const waiting = selected.filter((a) => ["awaiting_verification", "awaiting_setup"].includes(a.state)).length;
+  return progressBar("Selected actions processed", { completed: processed, total: selected.length, unit: "actions" }) + `<small>${waiting} awaiting app checks or setup. Failed and blocked actions need attention before completion.</small>`;
+}
+function optimizationActionProgress(action) {
+  const active = [...operationProgress.values()].find((op) => (op.progress?.action_id || op.actionId) === action.id);
+  const data = active?.progress || optimizationState.actionProgress[action.id];
+  if (active) return progressBar(data?.label || `Working: ${action.title}`, data || {});
+  if (action.state === "running") return progressBar(`Working: ${action.title}`);
+  const labels = { pending: "Queued", blocked: "Blocked", failed: "Failed", interrupted: "Paused; resume required", awaiting_verification: "File work finished · awaiting app verification", awaiting_setup: "File work finished · awaiting app setup", complete: "Complete", rolled_back: "Rolled back" };
+  const done = ["awaiting_verification", "awaiting_setup", "complete", "rolled_back"].includes(action.state);
+  return progressBar(labels[action.state] || action.state, { completed: done ? 1 : 0, total: 1 }, action.error ? "has-error" : "");
+}
+function updateOptimizationProgress() {
+  const plan = optimizationState.plan;
+  if (!plan) return;
+  document.querySelectorAll("[data-opt-progress]").forEach((node) => {
+    const action = plan.actions.find((a) => a.id === node.dataset.optProgress);
+    if (action) node.innerHTML = optimizationActionProgress(action);
+  });
+  const overall = document.querySelector("[data-opt-overall-progress]");
+  if (overall) overall.innerHTML = optimizationOverallProgress(plan);
+}
+function optimizationAlreadyAvailable(model, app) {
+  const normalize = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
+  return model.copies.some((c) => c.apps.some((name) => [normalize(app.id), normalize(app.name)].some((target) => normalize(name).includes(target))));
+}
+function optimizationSharing(plan) {
+  if (!plan.models.length) return "";
+  return `<article class="panel"><div class="panel-header"><div><h2>Use your models across apps</h2><p>Share unique models as well as duplicates. Select a target app to reuse existing weights; required centralization is selected with it. App inference must still be verified.</p></div><button id="opt-suggest-sharing" class="secondary" ${optimizationState.running ? "disabled" : ""}>Suggest compatible sharing</button></div><p>Native Ollama imports may add a separate copy. Save adjustments to recalculate storage before execution. Conversion stays optional for incompatible formats.</p><div class="table-scroll"><table aria-label="Model sharing opportunities"><thead><tr><th>Model and current apps</th>${plan.apps.map((app) => `<th>${esc(app.name)}</th>`).join("")}</tr></thead><tbody>${plan.models.map((model) => {
+    const bundle = model.central || model.copies[0]?.model;
+    return `<tr><td><strong>${esc(bundle.name)}</strong><small>${esc([...new Set(model.copies.flatMap((c) => c.apps))].join(", ") || "Central library")}</small></td>${plan.apps.map((app) => {
+      if (optimizationAlreadyAvailable(model, app)) return `<td>${badge("Already available", "good")}</td>`;
+      const action = plan.actions.find((a) => a.kind === "register" && !a.source_action && a.model_key === model.key && a.target_app === app.id);
+      if (!action) return '<td>—</td>';
+      if (action.blocked_reason) return `<td><small>${esc(action.blocked_reason)}</small></td>`;
+      if (!optimizationEditable(action)) return `<td>${badge(action.state.replaceAll("_", " "), "muted")}</td>`;
+      return `<td><label class="check-row"><input type="checkbox" data-opt-share="${esc(action.id)}" aria-label="Use ${esc(bundle.name)} in ${esc(app.name)}" ${action.selected ? "checked" : ""} ${optimizationState.running ? "disabled" : ""}><span>${app.installed ? "Share existing model" : "Share after app setup"}</span></label></td>`;
+    }).join("")}</tr>`;
+  }).join("")}</tbody></table></div></article>`;
+}
+function selectOptimizationSharing(action, selected) {
+  if (!optimizationEditable(action)) return;
+  action.selected = selected;
+  if (selected) for (const id of action.depends_on) {
+    const required = optimizationState.plan.actions.find((a) => a.id === id);
+    if (required?.kind === "centralize" && optimizationEditable(required)) required.selected = true;
+  }
+  optimizationState.dirty = true;
+}
 function optimizationAction(action) {
   const o = optimizationState;
   const editable = optimizationEditable(action) && !o.running;
@@ -92,7 +151,7 @@ function optimizationAction(action) {
     action.target_app === "lmstudio";
   const selected = action.selected;
   const body = `<div class="opt-action" data-opt-action="${esc(action.id)}"><div class="row"><label class="check-row grow"><input data-opt-select type="checkbox" ${selected ? "checked" : ""} ${editable ? "" : "disabled"}><strong>${esc(action.title)}</strong></label>${badge(action.state.replaceAll("_", " "), action.state === "complete" ? "good" : action.blocked_reason || action.error ? "warn" : "muted")}</div>
-  <p>${esc(action.reason)}</p>${action.blocked_reason ? `<p class="warning">${esc(action.blocked_reason)}</p>` : ""}${action.error ? `<p class="warning">${esc(action.error)}</p>` : ""}
+  <p>${esc(action.reason)}</p><div data-opt-progress="${esc(action.id)}">${optimizationActionProgress(action)}</div>${action.blocked_reason ? `<p class="warning">${esc(action.blocked_reason)}</p>` : ""}${action.error ? `<p class="warning">${esc(action.error)}</p>` : ""}
   ${action.depends_on.length ? `<small>Requires: ${action.depends_on.map((id) => esc(o.plan.actions.find((a) => a.id === id)?.title || id)).join("; ")}</small>` : ""}
   <div class="fields">${destination ? `<label>${action.target_app === "lmstudio" ? "LM Studio models folder (absolute path)" : "Output folder within central library"}<input data-opt-setting="destination" value="${esc(action.settings.destination)}" ${editable ? "" : "disabled"}></label>` : ""}
   ${
@@ -150,24 +209,8 @@ async function refreshOptimization() {
     const discovered = await optimizationCall("discover");
     if (library !== state.library) return;
     o.apps = discovered.apps;
-    if (!o.folders.length) {
-      const paths = new Map();
-      for (const app of o.apps)
-        for (const folder of app.folders.filter((f) => f.exists)) {
-          const existing = paths.get(folder.path);
-          if (existing) {
-            existing.app += ` / ${app.name}`;
-            existing.apps.push(app.name);
-          } else
-            paths.set(folder.path, {
-              path: folder.path,
-              app: app.name,
-              apps: [app.name],
-              selected: true,
-            });
-        }
-      o.folders = [...paths.values()];
-    }
+    seedScanFolders(o.apps.flatMap((app) => app.folders.filter((f) => f.exists).map((f) => ({ path: f.path, app: app.name, apps: [app.name], selected: true }))));
+    o.folders = scanFoldersState.items;
     if (library) o.plans = await optimizationCall("list");
   } catch (error) {
     notice(String(error), true);
@@ -232,6 +275,7 @@ function optimizationPoll() {
 }
 async function reviewOptimization() {
   const o = optimizationState;
+  if (o.reviewOnly) throw new Error("Plan execution is disabled in this review window.");
   if (o.dirty) await saveOptimization();
   const selected = o.plan.actions.filter(
     (a) =>
@@ -331,29 +375,22 @@ function optimizationVerification(action) {
 function wireOptimization() {
   const o = optimizationState;
   $("#opt-discover")?.addEventListener("click", () => run(refreshOptimization));
-  $("#opt-add-folder")?.addEventListener("click", () =>
-    run(async () => {
-      const path = await pick("Choose an existing model or adapter folder");
-      if (path && !o.folders.some((f) => f.path === path))
-        o.folders.push({ path, app: "Custom folder", selected: true });
-    }),
-  );
-  document
-    .querySelectorAll("[data-opt-folder]")
-    .forEach(
-      (input) =>
-        (input.onchange = () =>
-          (o.folders[Number(input.dataset.optFolder)].selected =
-            input.checked)),
-    );
-  document.querySelectorAll("[data-opt-folder-label]").forEach(
-    (input) =>
-      (input.oninput = () => {
-        const folder = o.folders[Number(input.dataset.optFolderLabel)];
-        folder.app = input.value.trim() || "Custom folder";
-        folder.apps = null;
-      }),
-  );
+  document.querySelectorAll("[data-opt-share]").forEach((input) => {
+    input.onchange = () => { selectOptimizationSharing(o.plan.actions.find((a) => a.id === input.dataset.optShare), input.checked); render(); };
+  });
+  $("#opt-suggest-sharing")?.addEventListener("click", () => {
+    for (const model of o.plan.models) for (const app of o.plan.apps.filter((app) => app.installed)) {
+      const action = o.plan.actions.find((a) => a.kind === "register" && !a.source_action && a.model_key === model.key && a.target_app === app.id);
+      if (action && !action.blocked_reason && !optimizationAlreadyAvailable(model, app)) selectOptimizationSharing(action, true);
+    }
+    render();
+  });
+  if ($("#opt-folders")) $("#opt-folders").ontoggle = (event) => { o.foldersOpen = event.currentTarget.open; };
+  wireScanFolderList($("#content"), (redraw) => { if (redraw) render(); });
+  $("#opt-add-folder")?.addEventListener("click", () => run(() => addPickedScanFolders()));
+  $("#opt-add-detected")?.addEventListener("click", () => run(async () => {
+    addScanFolders((o.apps || []).flatMap((app) => app.folders.filter((f) => f.exists).map((f) => ({ path: f.path, app: app.name, apps: [app.name], selected: true }))));
+  }));
   $("#opt-scan")?.addEventListener("click", () =>
     run(async () => {
       if (o.running)
@@ -366,18 +403,16 @@ function wireOptimization() {
         await chooseLibrary();
         if (!state.library) return;
       }
-      const folders = o.folders
-        .filter((f) => f.selected)
-        .flatMap(({ path, app, apps }) =>
-          (apps || [app]).map((label) => ({ path, app: label })),
-        );
+      const folders = selectedScanFolders();
       if (!folders.length)
         throw new Error("Select or add at least one source folder.");
       notice(
         "Reading model bundles and hashing files. Large stores can take several minutes.",
       );
+      o.actionProgress = {};
       o.plan = await optimizationCall("scan", { folders });
       o.library = state.library;
+      o.foldersOpen = false;
       o.dirty = false;
       o.plans = await optimizationCall("list");
       notice(

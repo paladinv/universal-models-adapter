@@ -131,6 +131,7 @@ pub fn hash_file(path: &Path) -> Result<(String, u64)> {
     let mut digest = Sha256::new();
     let mut buffer = vec![0u8; 1024 * 1024];
     let mut bytes = 0u64;
+    progress::file("hashing", path, 0, before.len());
     loop {
         let count = file.read(&mut buffer)?;
         if count == 0 {
@@ -138,6 +139,7 @@ pub fn hash_file(path: &Path) -> Result<(String, u64)> {
         }
         digest.update(&buffer[..count]);
         bytes += count as u64;
+        progress::file("hashing", path, bytes, before.len());
     }
     let after = fs::metadata(path)?;
     if same_file::Handle::from_path(path)? != identity {
@@ -158,6 +160,7 @@ fn format_file(path: &Path) -> Option<Format> {
         if file.read_exact(&mut header).is_ok()
             && &header[..4] == b"GGUF"
             && matches!(u32::from_le_bytes(header[4..8].try_into().ok()?), 2 | 3)
+            && u64::from_le_bytes(header[8..16].try_into().ok()?) > 0
             && len > 24
         {
             return Some(Format::Gguf);
@@ -358,6 +361,7 @@ pub fn scan(root: &Path) -> Result<Scan> {
 }
 
 fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
+    progress::phase(format!("Finding model bundles in {}", root.display()));
     let canonical = root.canonicalize()?;
     let mut models = Vec::new();
     let mut warnings = Vec::new();
@@ -409,7 +413,7 @@ fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
                 .is_some_and(|e| e == "gguf" || e == "safetensors") =>
             {
                 warnings.push(format!(
-                    "Invalid or incomplete model header: {}",
+                    "Invalid, incomplete, or tokenizer-only model header: {}",
                     path.display()
                 ))
             }
@@ -801,7 +805,7 @@ fn ensure_payload(root: &Path, entry: &Mapping) -> Result<()> {
             .write(true)
             .open(&stage)?;
         let result = (|| -> Result<()> {
-            std::io::copy(&mut input, &mut output)?;
+            progress::copy(&mut input, &mut output, &entry.source, entry.bytes)?;
             output.sync_all()?;
             if !verified(&stage, &entry.hash) {
                 return fail("Copy integrity check failed");
@@ -1060,7 +1064,7 @@ pub fn rollback(library: &Path, id: &str) -> Result<Migration> {
                         .write(true)
                         .create_new(true)
                         .open(&staged)?;
-                    std::io::copy(&mut input, &mut output)?;
+                    progress::copy(&mut input, &mut output, &entry.destination, entry.bytes)?;
                     output.sync_all()?;
                     drop(output);
                 }
@@ -1212,6 +1216,7 @@ pub mod hardware;
 mod health;
 pub mod optimization;
 pub mod playground;
+pub mod progress;
 pub mod unsloth;
 pub use health::{inspect_health, inspect_model_health, repair_reference, Health, ReferenceRepair};
 

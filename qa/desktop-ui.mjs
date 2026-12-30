@@ -762,7 +762,7 @@ try {
     .getByText("Current file · test-model.gguf", { exact: true })
     .waitFor();
   assert.equal(
-    await page.getByRole("progressbar").getAttribute("value"),
+    await page.getByRole("progressbar", { name: "Download progress for qa/download", exact: true }).getAttribute("value"),
     String(512 * 1024 ** 2),
   );
   await button("Overview").click();

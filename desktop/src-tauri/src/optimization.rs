@@ -293,6 +293,7 @@ fn inspect_adapter(path: &Path, boundary: &Path) -> Result<Adapter> {
 }
 
 pub fn scan_plan(library: &Path, folders: Vec<guided::ScanFolder>) -> Result<Plan> {
+    crate::progress::phase("Checking installed apps and device capabilities");
     let ram_bytes = crate::hardware::detect().ram_bytes;
     let root = root_existing(library)?;
     let _guard = lock_library(&root)?;
@@ -312,7 +313,19 @@ pub fn scan_plan(library: &Path, folders: Vec<guided::ScanFolder>) -> Result<Pla
             Err(e) => warnings.push(format!("{}: {e}", folder.path.display())),
         }
     }
-    for (folder, apps) in &roots {
+    for (index, (folder, apps)) in roots.iter().enumerate() {
+        crate::progress::report(
+            "scanning",
+            format!(
+                "Scanning folder {} of {} · {}",
+                index + 1,
+                roots.len(),
+                folder.display()
+            ),
+            Some(index as u64),
+            Some(roots.len() as u64),
+            "folders",
+        );
         let scan = scan_excluding(folder, Some(&root))?;
         warnings.extend(scan.warnings);
         for model in scan.models {
@@ -441,12 +454,25 @@ pub fn scan_plan(library: &Path, folders: Vec<guided::ScanFolder>) -> Result<Pla
             }
         }
         for app in &apps {
+            let normalized = |value: &str| {
+                value
+                    .chars()
+                    .filter(char::is_ascii_alphanumeric)
+                    .collect::<String>()
+                    .to_lowercase()
+            };
             let already = model.copies.iter().any(|c| {
-                c.apps
-                    .iter()
-                    .any(|a| a.to_lowercase().contains(&app.name.to_lowercase()))
+                c.apps.iter().any(|a| {
+                    normalized(a).contains(&normalized(&app.name))
+                        || normalized(a).contains(&normalized(&app.id))
+                })
             });
-            let mut register=new_action("register",format!("Make {} available to {}",bundle.name,app.name),"Create app-specific references or registration. Candidate compatibility requires an inference check; a native import can consume additional disk space.",&model.key,!already && app.id=="lmstudio" && app.folders.iter().any(|f|f.exists));
+            let suggested = !already
+                && app.installed
+                && can_share(&bundle.format, model.multimodal, &app.id)
+                && (app.id != "lmstudio" || app.folders.iter().any(|f| f.exists))
+                && (app.id != "ollama" || app.executable.is_some());
+            let mut register=new_action("register",format!("Make {} available to {}",bundle.name,app.name),"Reuse these existing weights in another app through an app-specific reference, local model path, or native import. No conversion is required. Verify inference in the target app; native imports may consume additional storage.",&model.key,suggested);
             register.target_app = Some(app.id.clone());
             if let Some(id) = &central {
                 register.depends_on.push(id.clone());
@@ -515,8 +541,50 @@ pub fn scan_plan(library: &Path, folders: Vec<guided::ScanFolder>) -> Result<Pla
         ram_bytes,
     };
     recalculate(&mut plan)?;
+    // Unsupported registrations remain visible for review, never preselected.
+    for action in &mut plan.actions {
+        if action.kind == "register" && action.blocked_reason.is_some() {
+            action.selected = false;
+        }
+    }
+    recalculate(&mut plan)?;
     save(&mut plan)?;
     Ok(plan)
+}
+
+/// Format-level candidate only; actual app-version inference remains mandatory.
+fn can_share(format: &Format, multimodal: bool, app: &str) -> bool {
+    match app {
+        "lmstudio" => {
+            *format == Format::Gguf
+                || (*format == Format::Mlx
+                    && cfg!(all(target_os = "macos", target_arch = "aarch64")))
+        }
+        "ollama" => *format == Format::Gguf && !multimodal,
+        "unsloth" => matches!(format, Format::Gguf | Format::SafeTensors),
+        "huggingface" => *format == Format::SafeTensors,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+
+    #[test]
+    fn sharing_candidates_include_unique_models_and_respect_formats() {
+        // Candidate sharing is independent of duplicate count and source app.
+        for target in ["lmstudio", "ollama", "unsloth"] {
+            assert!(can_share(&Format::Gguf, false, target));
+        }
+        assert!(!can_share(&Format::Gguf, true, "ollama"));
+        assert!(!can_share(&Format::SafeTensors, false, "lmstudio"));
+        assert!(can_share(&Format::SafeTensors, true, "unsloth"));
+        assert!(can_share(&Format::SafeTensors, false, "huggingface"));
+        assert!(!can_share(&Format::Mlx, false, "unsloth"));
+        assert!(!can_share(&Format::Gguf, false, "huggingface"));
+        assert!(!can_share(&Format::Gguf, false, "unknown"));
+    }
 }
 
 fn output_folder(plan: &Plan, action: &Action) -> Result<PathBuf> {
@@ -657,6 +725,15 @@ fn recalculate(plan: &mut Plan) -> Result<()> {
             }
         }
         if action.kind == "register" {
+            if action.target_app.as_deref() == Some("ollama")
+                && plan
+                    .tools
+                    .ollama
+                    .as_ref()
+                    .is_none_or(|path| !path.is_file())
+            {
+                reason = Some("Choose the installed Ollama executable before registration".into());
+            }
             if action.target_app.as_deref() == Some("lmstudio")
                 && !Path::new(&action.settings.destination).is_dir()
             {
@@ -688,6 +765,17 @@ fn recalculate(plan: &mut Plan) -> Result<()> {
                 && expected == Some(Format::SafeTensors)
             {
                 reason = Some("LM Studio needs a supported GGUF or MLX variant".into());
+            }
+            if action.target_app.as_deref() == Some("unsloth") && expected == Some(Format::Mlx) {
+                reason = Some(
+                    "This Unsloth integration needs GGUF or a supported SafeTensors checkpoint"
+                        .into(),
+                );
+            }
+            if action.target_app.as_deref() == Some("huggingface")
+                && expected != Some(Format::SafeTensors)
+            {
+                reason = Some("This local pretrained-path integration needs a complete SafeTensors checkpoint".into());
             }
         }
         if action.selected {
@@ -1133,6 +1221,8 @@ pub fn execute(
             continue;
         }
         plan.actions[index].error = None;
+        let _progress_action = crate::progress::action(&action.id);
+        crate::progress::phase(action.title.clone());
         update_action(&mut plan, index, "running")?;
         let result = execute_action(&mut plan, index, cancel);
         if let Err(error) = result {

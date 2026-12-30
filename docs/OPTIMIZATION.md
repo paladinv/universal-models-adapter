@@ -2,11 +2,19 @@
 
 The desktop **Optimize models** page scans app model stores, saves an editable plan, and executes only selected actions. Existing discovery, playground, benchmarks, downloads, Unsloth archives, and manual migrations remain available.
 
+A saved plan can also be opened directly with `uma --review-plan /absolute/library/path PLAN_ID`. This launch loads the plan without changing the remembered library and allows read-only source rescans while disabling optimization execution, cleanup, rollback, and verification. A temporary preview library can be used to inventory files before choosing a permanent destination; reopen UMA normally, choose that destination, and rescan before execution.
+
 ## Discovery and inventory
 
 The first integrations are LM Studio, Ollama, Unsloth, and Hugging Face caches. Discovery checks executable/application evidence independently from known folders, environment overrides, and recognized LM Studio settings. Custom and portable locations can be added explicitly. Finding a cache does not establish that every runtime using it is installed.
 
 Inventory preserves complete GGUF, SafeTensors, and MLX bundles, including shards and metadata. Overlapping scans are merged. Physical backing identities, links, and caches are considered when estimating recovery. Byte differences remain separate variants even when model names match.
+
+**Folders to scan** is a shared, persistent list used by **Scan folders**, duplicate discovery, and optimization. Add several folders in one picker, edit their app/source labels, temporarily deselect entries, or remove entries without touching their files. The list is saved locally across launches, including an intentionally empty list. Refreshing app detection does not restore removed folders; **Add detected folders** adds them explicitly. Changing the central library leaves this source list intact.
+
+The **Use your models across apps** table includes unique models and duplicates. It shows which apps already use each bundle, supported sharing candidates, and blocked formats. Selecting an existing-model target also selects its required centralization action. **Suggest compatible sharing** selects candidates for detected installations without enabling conversion or tool setup. New plans suggest compatible LM Studio, Ollama, Unsloth, and Hugging Face integrations where available. Native Ollama imports are included as additional copies in storage estimates; save adjustments to recalculate before execution.
+
+Foreground actions have progress bars throughout the app. Scans and file operations report the current folder or file and measured byte progress; these percentages describe that file, not an estimated whole-scan completion. Every optimization action also has its own bar and the plan shows selected actions processed. External conversions, quantization, merging, installation, and native imports use an indeterminate bar when their tools expose no reliable total. File work awaiting inference/setup is labeled separately from completion. Verification, cleanup, rollback, health checks, downloads, benchmarks, and checkpoint operations also show progress. Percentages and time estimates are never fabricated.
 
 Adapters are inventoried separately from inference bundles. Adapter SafeTensors and matching tokenizer/processor assets are copied independently before a merge; active training state and independent Unsloth archives are preserved.
 

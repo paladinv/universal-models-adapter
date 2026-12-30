@@ -196,6 +196,10 @@ pub(super) fn command_output(
     cancel: &AtomicBool,
     offline: bool,
 ) -> Result<(bool, String)> {
+    crate::progress::phase(format!(
+        "Running {} · waiting for tool output",
+        executable.file_name().unwrap_or_default().to_string_lossy()
+    ));
     if !executable.is_file() {
         return fail(format!("Executable not found: {}", executable.display()));
     }

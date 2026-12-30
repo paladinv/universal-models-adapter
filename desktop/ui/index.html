@@ -53,9 +53,10 @@
               View your library, storage, and migration activity.
             </p>
           </div>
-          <button id="scan-button" class="primary">＋ Scan folder</button>
+          <button id="scan-button" class="primary">＋ Scan folders</button>
         </header>
         <div id="notice" role="status" aria-live="polite" hidden></div>
+        <div id="action-progress" aria-live="polite" hidden></div>
         <section id="content" aria-label="Workspace"></section>
         <footer>
           Models are stored on your device. Migration keeps recoverable
@@ -70,6 +71,8 @@
         ><button id="confirm-dialog" class="primary">Continue</button>
       </div>
     </dialog>
+    <script src="scan-folders.js"></script>
+    <script src="progress.js"></script>
     <script src="unsloth.js"></script>
     <script src="playground.js"></script>
     <script src="optimization.js"></script>
