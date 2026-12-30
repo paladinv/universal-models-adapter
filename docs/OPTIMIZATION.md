@@ -1,6 +1,6 @@
 # Optimize existing models
 
-The desktop **Optimize models** page scans app model stores, saves an editable plan, and executes only selected actions. Existing discovery, playground, benchmarks, downloads, Unsloth archives, and manual migrations remain available.
+The desktop **Optimize LLMs** page scans app model stores, saves an editable plan, and executes only selected actions. Existing discovery, playground, benchmarks, downloads, Unsloth archives, and manual migrations remain available.
 
 A saved plan can also be opened directly with `uma --review-plan /absolute/library/path PLAN_ID`. This launch loads the plan without changing the remembered library and allows read-only source rescans while disabling optimization execution, cleanup, rollback, and verification. A temporary preview library can be used to inventory files before choosing a permanent destination; reopen UMA normally, choose that destination, and rescan before execution.
 
@@ -12,8 +12,9 @@ Inventory preserves complete GGUF, SafeTensors, and MLX bundles, including shard
 
 **Folders to scan** is a shared, persistent list used by **Scan folders**, duplicate discovery, and optimization. Add several folders in one picker, edit their app/source labels, temporarily deselect entries, or remove entries without touching their files. The list is saved locally across launches, including an intentionally empty list. Refreshing app detection does not restore removed folders; **Add detected folders** adds them explicitly. Changing the central library leaves this source list intact.
 
-The **Use your models across apps** table includes unique models and duplicates. It shows which apps already use each bundle, supported sharing candidates, and blocked formats. Selecting an existing-model target also selects its required centralization action. **Suggest compatible sharing** selects candidates for detected installations without enabling conversion or tool setup. New plans suggest compatible LM Studio, Ollama, Unsloth, and Hugging Face integrations where available. Native Ollama imports are included as additional copies in storage estimates; save adjustments to recalculate before execution.
+The review opens with one batch: affected models, recovery after cleanup, staging space, and any new Ollama copies. Duplicate groups come first, followed by reference sharing, with a staging target of 32 GiB per batch. Larger individual bundles stay intact. Saving recalculates actual space; batches are suggestions, not automatic execution. Finish app checks and recovery backup cleanup before selecting the next batch. A permanent destination and fresh scan are required before executing a temporary preview.
 
+**Adjust which apps can use each model** opens the sharing matrix on demand. Selecting a target also selects its required centralization action. **Suggest reference sharing** includes supported detected installations except new Ollama imports. Existing Ollama blobs and manifests remain usable through preserved paths; new native imports can add another copy and require explicit selection. Advanced action, path, conversion, and setup controls are collapsed separately.
 Foreground actions have progress bars throughout the app. Scans and file operations report the current folder or file and measured byte progress; these percentages describe that file, not an estimated whole-scan completion. Every optimization action also has its own bar and the plan shows selected actions processed. External conversions, quantization, merging, installation, and native imports use an indeterminate bar when their tools expose no reliable total. File work awaiting inference/setup is labeled separately from completion. Verification, cleanup, rollback, health checks, downloads, benchmarks, and checkpoint operations also show progress. Percentages and time estimates are never fabricated.
 
 Adapters are inventoried separately from inference bundles. Adapter SafeTensors and matching tokenizer/processor assets are copied independently before a merge; active training state and independent Unsloth archives are preserved.
@@ -28,7 +29,7 @@ Conversion and merging are opt-in. Presets use detected RAM as a rough starting 
 
 Plans live in `optimization_plans` in the existing library SQLite catalog. Creating or editing a plan does not create migration jobs or change source models. Actual jobs are created from the approved plan when execution starts.
 
-- Centralization rechecks source hashes, stages verified central objects, and retains independent recovery backups before replacing app paths.
+- Centralization rechecks source hashes, stages verified central objects, and retains independent recovery backups before replacing app paths. GGUF model views use readable publisher/model folders and `.gguf` filenames so custom-folder apps do not display catalog hashes as model names or misread them as parameter counts. Internal catalog IDs and object hashes remain independent of display paths.
 - Same-volume references use hard links. Between drives, verified copying plus symbolic references is supported where the filesystem, app and permissions permit it. Windows may need Developer Mode for symbolic links. The central object store itself needs hard-link support, such as APFS or NTFS.
 - Keep required drives connected. A missing drive or unsupported reference leaves recoverable originals intact and the action needing attention.
 - Pause cancels converter process trees; an in-progress file migration can finish its current action first. Restarting an interrupted conversion rebuilds its staging files. A reopened abandoned plan is marked paused and can be reviewed before resuming.
@@ -43,9 +44,9 @@ Original full-precision files stay by default. Optional **Retire standalone sour
 
 | Integration | Behavior |
 | --- | --- |
-| LM Studio | Create owned references under `UMA/<model id>` in the selected models folder. GGUF digest filenames receive a `.gguf` extension. Complete MLX checkpoints require Apple Silicon. Unrelated files are never overwritten. |
+| LM Studio | Create owned references under `<publisher>/<model>` in the selected models folder. Prefer the GGUF repository URL for publisher and repository labels, and readable filenames from identical source copies; digest-only sources receive a `.gguf` extension. Missing publisher evidence is labeled Local rather than attributed to UMA. Complete MLX checkpoints require Apple Silicon. Unrelated files are never overwritten. |
 | Ollama | Existing blob migration keeps original digest paths and manifests. A new text GGUF variant uses a reserved `uma-<action UUID>` tag through the selected Ollama CLI. Native imports may retain another physical copy. New multimodal tags stay blocked until an appropriate projector/encoder import recipe exists. |
-| Unsloth | Present the central `models` folder for **On Device → Custom folders**. The action remains awaiting setup until the user adds it and verifies inference. UMA does not write undocumented app databases. |
+| Unsloth | Present the central `models` folder for **On Device → Custom folders**, with subfolder scanning enabled. Publisher names are included in the readable model view names; Unsloth’s **Custom folder** badge identifies the storage source and remains unchanged. The action remains awaiting setup until the user adds it and verifies inference. UMA does not write undocumented app databases. |
 | Hugging Face | Preserve existing cache relationships; expose complete central checkpoints as explicit local model paths. A central `models` folder is not a Hugging Face cache and is not substituted for `HF_HUB_CACHE`. |
 
 Compatibility remains a candidate until the selected model loads in the intended app. Converter support, app versions, architecture, modality, and platform all matter.
@@ -82,3 +83,7 @@ cargo test --manifest-path desktop/src-tauri/Cargo.toml --test optimization inst
 ```
 
 These tiny fixtures establish that the local tool path can execute; they do not establish support or quality for arbitrary downloaded models. Real app-version and hardware checks remain required before backup cleanup.
+
+**Optimize media** is a separate review page for media centralization. Plans keep one persisted action graph, but each page shows its own models and actions. A warning exposes selections outside the workspace and execution is blocked until those unstarted actions are deselected. Scan previews save only the active workspace’s initial recommendation. Actual generation, media setup composition, derivation, and app sharing live on the image, video, and audio pages.
+
+Shared text encoders remain visible in the LLM storage workflow even when classified as media assets. **Used by** lists include media setups that reference the same asset or exact underlying weight bytes. LLM conversions produce independent variants; they never rewrite encoder dependencies. Retirement is blocked while media consumers remain, and backup cleanup requires their setup generation validation as well as the existing per-app checks.

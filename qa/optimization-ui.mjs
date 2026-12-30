@@ -1,6 +1,6 @@
 // Controlled IPC UI checks; filesystem recovery is covered by Rust tests.
 import assert from "node:assert/strict";
-import { mkdir } from "node:fs/promises";
+import { mkdir, readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 const { chromium } = await import(
@@ -93,9 +93,22 @@ await page.addInitScript(() => {
   const setup = action("setup", "setup", "Set up isolated GGUF tools");
   setup.settings.recipe = "gguf";
   setup.model_key = "";
-  const uniqueModel = { ...model, id: "unique", name: "Single downloaded model.gguf", root: "/fixture/custom/unique" };
-  const uniqueCentral = { ...action("unique-central", "centralize", "Centralize single model"), model_key: "unique" };
-  const uniqueShare = { ...action("unique-share", "register", "Use single model in Ollama"), model_key: "unique", target_app: "ollama", depends_on: ["unique-central"] };
+  const uniqueModel = {
+    ...model,
+    id: "unique",
+    name: "Single downloaded model.gguf",
+    root: "/fixture/custom/unique",
+  };
+  const uniqueCentral = {
+    ...action("unique-central", "centralize", "Centralize single model"),
+    model_key: "unique",
+  };
+  const uniqueShare = {
+    ...action("unique-share", "register", "Use single model in Ollama"),
+    model_key: "unique",
+    target_app: "ollama",
+    depends_on: ["unique-central"],
+  };
   const plan = {
     id: "plan-fixture",
     revision: 1,
@@ -139,15 +152,54 @@ await page.addInitScript(() => {
       note: "Already shared backing files count once. Originals remain retained.",
     },
   };
-  plan.models.push({ key: "unique", copies: [{ model: uniqueModel, apps: ["Custom runtime"], on_library_volume: true }], central: null, floating_point: false, architecture: "llama", multimodal: false });
+  plan.models.push({
+    key: "unique",
+    copies: [
+      { model: uniqueModel, apps: ["Custom runtime"], on_library_volume: true },
+    ],
+    central: null,
+    floating_point: false,
+    architecture: "llama",
+    multimodal: false,
+  });
+  const mediaBundle = {
+    ...model,
+    id: "media-fixture",
+    name: "Image-only optimization fixture",
+    media: { modality: "image", role: "weights", family: "sdxl" },
+  };
+  plan.models.push({
+    key: "media",
+    copies: [
+      { model: mediaBundle, apps: ["ComfyUI"] },
+      {
+        model: { ...mediaBundle, root: "/fixture/media-copy" },
+        apps: ["Custom media"],
+      },
+    ],
+    central: null,
+    multimodal: false,
+    floating_point: false,
+  });
+  plan.actions.push({
+    ...action("media-central", "centralize", "Consolidate image weights", true),
+    model_key: "media",
+  });
   window.optimizationRequests = [];
   window.progressListeners = [];
   window.__TAURI__ = {
-    event: { listen: async (name, handler) => { if (name === "uma-progress") window.progressListeners.push(handler); return () => {}; } },
+    event: {
+      listen: async (name, handler) => {
+        if (name === "uma-progress") window.progressListeners.push(handler);
+        return () => {};
+      },
+    },
     core: {
       invoke: async (command, args = {}) => {
         if (command === "optimization_launch_review")
-          return localStorage.getItem("uma.qa.review") ? structuredClone(plan) : null;
+          return localStorage.getItem("uma.qa.review")
+            ? structuredClone(plan)
+            : null;
         if (command === "plugin:dialog|open")
           return args.options.title.includes("central")
             ? "/fixture/library"
@@ -176,7 +228,9 @@ await page.addInitScript(() => {
         if (request.action === "scan") {
           plan.folders = request.folders;
           window.scanProgressToken = args.progressId;
-          return new Promise((resolve) => { window.finishScan = () => resolve(structuredClone(plan)); });
+          return new Promise((resolve) => {
+            window.finishScan = () => resolve(structuredClone(plan));
+          });
         }
         if (request.action === "get") return structuredClone(plan);
         if (request.action === "edit") {
@@ -199,16 +253,18 @@ await page.addInitScript(() => {
           assertRevision(request.revision);
           if (!request.apps_closed) throw new Error("Models must be idle");
           window.executeProgressToken = args.progressId;
-          return new Promise((resolve) => { window.finishExecution = () => {
-          for (const a of plan.actions.filter((a) => a.selected)) {
-            a.state = "awaiting_verification";
-            a.output = { ...model, root: "/fixture/library/models/qwen3" };
-            if (a.kind === "centralize") a.job_id = "job";
-          }
-          plan.state = "awaiting_verification";
-          plan.revision++;
-          resolve(structuredClone(plan));
-          }; });
+          return new Promise((resolve) => {
+            window.finishExecution = () => {
+              for (const a of plan.actions.filter((a) => a.selected)) {
+                a.state = "awaiting_verification";
+                a.output = { ...model, root: "/fixture/library/models/qwen3" };
+                if (a.kind === "centralize") a.job_id = "job";
+              }
+              plan.state = "awaiting_verification";
+              plan.revision++;
+              resolve(structuredClone(plan));
+            };
+          });
         }
         if (request.action === "verify") {
           const a = plan.actions.find((a) => a.id === request.action_id);
@@ -236,7 +292,7 @@ await page.addInitScript(() => {
 try {
   await page.goto(pathToFileURL(resolve(root, "desktop/ui/index.html")).href);
   await page
-    .getByRole("button", { name: "Optimize models", exact: true })
+    .getByRole("button", { name: "Optimize LLMs", exact: true })
     .click();
   await page
     .getByText("Installation unconfirmed", { exact: true })
@@ -245,39 +301,237 @@ try {
   await page.getByRole("button", { name: "Choose central library" }).click();
   await page.getByRole("button", { name: "Add custom folder" }).click();
   await page.locator('[data-scan-label="3"]').fill("Custom runtime");
-  await page.getByRole("button", { name: "Remove /fixture/removed", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Remove /fixture/removed", exact: true })
+    .click();
   await page.locator('[data-scan-selected="2"]').uncheck();
   await page.reload();
-  await page.getByRole("button", { name: "Optimize models", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Optimize LLMs", exact: true })
+    .click();
   await page.locator('[data-scan-label="3"]').waitFor();
-  assert.equal(await page.locator('[data-scan-label="3"]').inputValue(), "Custom runtime");
-  assert.equal(await page.locator('[data-scan-selected="2"]').isChecked(), false);
-  assert.equal(await page.getByRole("button", { name: "Remove /fixture/removed", exact: true }).count(), 0);
+  assert.equal(
+    await page.locator('[data-scan-label="3"]').inputValue(),
+    "Custom runtime",
+  );
+  assert.equal(
+    await page.locator('[data-scan-selected="2"]').isChecked(),
+    false,
+  );
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Remove /fixture/removed", exact: true })
+      .count(),
+    0,
+  );
   await page.getByRole("button", { name: "Refresh apps" }).click();
-  assert.equal(await page.locator('[data-scan-label]').count(), 4);
+  assert.equal(await page.locator("[data-scan-label]").count(), 4);
   await page.locator('[data-scan-selected="2"]').check();
   await page.locator("#scan-button").click();
-  await page.getByRole("heading", { name: "Choose folders to scan", exact: true }).waitFor();
-  assert.equal(await page.locator('#dialog [data-scan-label="3"]').inputValue(), "Custom runtime");
+  await page
+    .getByRole("heading", { name: "Choose folders to scan", exact: true })
+    .waitFor();
+  assert.equal(
+    await page.locator('#dialog [data-scan-label="3"]').inputValue(),
+    "Custom runtime",
+  );
   await page.locator("#cancel-dialog").click();
   await page.getByRole("button", { name: "Scan and suggest plan" }).click();
-  await page.getByRole("progressbar", { name: "Scanning and planning cross-app sharing", exact: true }).waitFor();
-  await page.evaluate(() => window.progressListeners.forEach((handler) => handler({ payload: { token: window.scanProgressToken, progress: { phase: "hashing", label: "Checking a model file", completed: 512, total: 1024, unit: "bytes" } } })));
-  assert.equal(await page.getByRole("progressbar", { name: "Checking a model file", exact: true }).getAttribute("value"), "512");
+  await page
+    .getByRole("progressbar", {
+      name: "Scanning and planning cross-app sharing",
+      exact: true,
+    })
+    .waitFor();
+  await page.evaluate(() =>
+    window.progressListeners.forEach((handler) =>
+      handler({
+        payload: {
+          token: window.scanProgressToken,
+          progress: {
+            phase: "hashing",
+            label: "Checking a model file",
+            completed: 512,
+            total: 1024,
+            unit: "bytes",
+          },
+        },
+      }),
+    ),
+  );
+  assert.equal(
+    await page
+      .getByRole("progressbar", { name: "Checking a model file", exact: true })
+      .getAttribute("value"),
+    "512",
+  );
   await page.evaluate(() => window.finishScan());
   await page
     .getByRole("heading", { name: "Your suggested action plan" })
     .waitFor();
   assert.equal(await page.locator("script script").count(), 0);
-  assert.equal(await page.evaluate(async () => { try { await invokeWithProgress("repair_reference"); } catch {} return operationProgress.size; }), 0);
-  await page.evaluate(() => window.progressListeners.forEach((handler) => handler({ payload: { token: window.scanProgressToken, progress: { label: "Late progress must be ignored", completed: 1, total: 1 } } })));
-  assert.equal(await page.getByRole("progressbar", { name: "Late progress must be ignored", exact: true }).count(), 0);
-  await page.getByRole("table", { name: "Model sharing opportunities" }).waitFor();
-  await page.getByRole("checkbox", { name: "Use Single downloaded model.gguf in Ollama", exact: true }).check();
-  assert.ok(await page.locator('[data-opt-action="unique-central"] [data-opt-select]').isChecked());
-  assert.equal(await page.locator('[data-opt-action="convert"] [data-opt-select]').isChecked(), false);
-  await page.getByRole("checkbox", { name: "Use Single downloaded model.gguf in Ollama", exact: true }).uncheck();
-  await page.locator('[data-opt-action="unique-central"] [data-opt-select]').uncheck();
+  assert.equal(
+    await page.evaluate(async () => {
+      try {
+        await invokeWithProgress("repair_reference");
+      } catch {}
+      return operationProgress.size;
+    }),
+    0,
+  );
+  await page.evaluate(() =>
+    window.progressListeners.forEach((handler) =>
+      handler({
+        payload: {
+          token: window.scanProgressToken,
+          progress: {
+            label: "Late progress must be ignored",
+            completed: 1,
+            total: 1,
+          },
+        },
+      }),
+    ),
+  );
+  assert.equal(
+    await page
+      .getByRole("progressbar", {
+        name: "Late progress must be ignored",
+        exact: true,
+      })
+      .count(),
+    0,
+  );
+  // Workspace separation also guards execution of a mixed saved selection.
+  assert.equal(await page.locator('[data-opt-model="media"]').count(), 0);
+  assert.equal(
+    await page.evaluate(
+      () =>
+        optimizationState.plan.actions.find((a) => a.id === "media-central")
+          .selected,
+    ),
+    false,
+  );
+  await page
+    .getByRole("button", { name: "Optimize media", exact: true })
+    .click();
+  assert.equal(await page.locator('[data-opt-model="weights"]').count(), 0);
+  assert.equal(await page.locator('[data-opt-model="media"]').count(), 1);
+  assert.equal(await page.locator("[data-opt-tool]").count(), 0);
+  assert.equal(await page.locator("#opt-sharing-details").count(), 0);
+  await page
+    .getByText("Choose a different batch · 1 available", { exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Choose batch 1", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Optimize LLMs", exact: true })
+    .click();
+  await page
+    .getByRole("button", {
+      name: "Use only language-model actions",
+      exact: true,
+    })
+    .waitFor();
+  await page
+    .getByRole("button", { name: "Review and execute", exact: true })
+    .click();
+  await page
+    .getByRole("status")
+    .filter({
+      hasText: "This selection includes actions from the other workspace",
+    })
+    .waitFor();
+  assert.equal(
+    await page.evaluate(
+      () =>
+        window.optimizationRequests.filter((r) => r.action === "execute")
+          .length,
+    ),
+    0,
+  );
+  await page
+    .getByRole("button", {
+      name: "Use only language-model actions",
+      exact: true,
+    })
+    .click();
+  await page.screenshot({
+    path: resolve(output, "optimization-concise-review.png"),
+    fullPage: true,
+  });
+  await page
+    .getByText("Choose a different batch · 1 available", { exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Choose batch 1", exact: true })
+    .click();
+  assert.equal(
+    await page
+      .locator('[data-opt-action="unique-share"] [data-opt-select]')
+      .isChecked(),
+    false,
+  );
+  // The default review focuses on the current batch; repeated controls are hidden.
+  assert.equal(
+    await page.locator("#opt-model-details").getAttribute("open"),
+    null,
+  );
+  assert.equal(
+    await page.locator("#opt-sharing-details").getAttribute("open"),
+    null,
+  );
+  assert.ok(
+    (await page.locator(".opt-review").innerText()).includes(
+      "New Ollama copies",
+    ),
+  );
+  await page.locator("#opt-sharing-details > summary").click();
+  await page.locator("#opt-model-details > summary").click();
+  for (const key of ["weights", "unique"])
+    await page.locator(`[data-opt-model="${key}"] > summary`).click();
+  await page
+    .getByRole("table", { name: "Model sharing opportunities" })
+    .waitFor();
+  await page
+    .getByRole("button", { name: "Suggest reference sharing", exact: true })
+    .click();
+  assert.equal(
+    await page
+      .getByRole("checkbox", {
+        name: "Use Single downloaded model.gguf in Ollama",
+        exact: true,
+      })
+      .isChecked(),
+    false,
+  );
+  await page
+    .getByRole("checkbox", {
+      name: "Use Single downloaded model.gguf in Ollama",
+      exact: true,
+    })
+    .check();
+  assert.ok(
+    await page
+      .locator('[data-opt-action="unique-central"] [data-opt-select]')
+      .isChecked(),
+  );
+  assert.equal(
+    await page
+      .locator('[data-opt-action="convert"] [data-opt-select]')
+      .isChecked(),
+    false,
+  );
+  await page
+    .getByRole("checkbox", {
+      name: "Use Single downloaded model.gguf in Ollama",
+      exact: true,
+    })
+    .uncheck();
+  await page
+    .locator('[data-opt-action="unique-central"] [data-opt-select]')
+    .uncheck();
   assert.ok(
     (await page.locator("#content").innerText()).includes(
       "Qwen3 8B <model>.gguf",
@@ -303,7 +557,7 @@ try {
     .selectOption("gguf_q5_k_m");
   await page.getByRole("button", { name: "Overview", exact: true }).click();
   await page
-    .getByRole("button", { name: "Optimize models", exact: true })
+    .getByRole("button", { name: "Optimize LLMs", exact: true })
     .click();
   await page.locator('[data-opt-action="convert"] select').waitFor();
   assert.equal(
@@ -346,9 +600,35 @@ try {
   await page.getByRole("button", { name: "Review and execute" }).click();
   await page.locator("#opt-idle").check();
   await page.getByRole("button", { name: "Execute selected plan" }).click();
-  await page.getByRole("progressbar", { name: "Executing selected model actions", exact: true }).waitFor();
-  await page.evaluate(() => window.progressListeners.forEach((handler) => handler({ payload: { token: window.executeProgressToken, progress: { action_id: "central", phase: "copying", label: "Copying selected weights", completed: 20, total: 100, unit: "bytes" } } })));
-  assert.equal(await page.locator('[data-opt-progress="central"] progress').getAttribute("value"), "20");
+  await page
+    .getByRole("progressbar", {
+      name: "Executing selected model actions",
+      exact: true,
+    })
+    .waitFor();
+  await page.evaluate(() =>
+    window.progressListeners.forEach((handler) =>
+      handler({
+        payload: {
+          token: window.executeProgressToken,
+          progress: {
+            action_id: "central",
+            phase: "copying",
+            label: "Copying selected weights",
+            completed: 20,
+            total: 100,
+            unit: "bytes",
+          },
+        },
+      }),
+    ),
+  );
+  assert.equal(
+    await page
+      .locator('[data-opt-progress="central"] progress')
+      .getAttribute("value"),
+    "20",
+  );
   await page.evaluate(() => window.finishExecution());
   await page.locator('[data-opt-action="central"] [data-opt-verify]').waitFor();
   await page.locator('[data-opt-action="central"] [data-opt-verify]').click();
@@ -372,21 +652,66 @@ try {
     ),
     "Page should fit the desktop viewport",
   );
+  await page
+    .getByText("Scan folders and detected apps", { exact: true })
+    .click();
   await page.getByText("Folders to scan", { exact: true }).click();
-  while (await page.locator('[data-scan-remove]').count()) await page.locator('[data-scan-remove]').first().click();
+  while (await page.locator("[data-scan-remove]").count())
+    await page.locator("[data-scan-remove]").first().click();
   await page.reload();
-  await page.getByRole("button", { name: "Optimize models", exact: true }).click();
-  await page.getByText("No folders in this list. Add folders to scan.", { exact: true }).waitFor();
+  await page
+    .getByRole("button", { name: "Optimize LLMs", exact: true })
+    .click();
+  await page
+    .getByText("No folders in this list. Add folders to scan.", { exact: true })
+    .waitFor();
   await page.getByRole("button", { name: "Refresh apps" }).click();
-  assert.equal(await page.locator('[data-scan-remove]').count(), 0);
-  await page.getByRole("button", { name: "Add detected folders", exact: true }).click();
-  assert.equal(await page.locator('[data-scan-remove]').count(), 3);
+  assert.equal(await page.locator("[data-scan-remove]").count(), 0);
+  await page
+    .getByRole("button", { name: "Add detected folders", exact: true })
+    .click();
+  assert.equal(await page.locator("[data-scan-remove]").count(), 3);
   await page.evaluate(() => localStorage.setItem("uma.qa.review", "1"));
   await page.reload();
-  await page.getByRole("heading", { name: "Review only · execution disabled" }).waitFor();
-  await page.getByRole("heading", { name: "Your suggested action plan" }).waitFor();
-  assert.equal(await page.getByRole("button", { name: "Review and execute", exact: true }).count(), 0);
-  assert.equal(await page.evaluate(() => window.optimizationRequests.filter((r) => r.action === "execute").length), 0);
+  await page
+    .getByRole("heading", { name: "Review only · execution disabled" })
+    .waitFor();
+  await page
+    .getByRole("heading", { name: "Your suggested action plan" })
+    .waitFor();
+  assert.equal(
+    await page
+      .getByRole("button", { name: "Review and execute", exact: true })
+      .count(),
+    0,
+  );
+  assert.equal(
+    await page.evaluate(
+      () =>
+        window.optimizationRequests.filter((r) => r.action === "execute")
+          .length,
+    ),
+    0,
+  );
+  if (process.env.UMA_REVIEW_FIXTURE) {
+    const actual = JSON.parse(
+      await readFile(process.env.UMA_REVIEW_FIXTURE, "utf8"),
+    );
+    await page.evaluate((plan) => {
+      state.library = plan.library;
+      optimizationState.plan = plan;
+      optimizationState.apps = plan.apps;
+      optimizationState.dirty = false;
+      optimizationState.detailsOpen = false;
+      optimizationState.sharingOpen = false;
+      optimizationState.sourcesOpen = false;
+      render();
+    }, actual);
+    await page.screenshot({
+      path: resolve(output, "adjusted-review.png"),
+      fullPage: true,
+    });
+  }
   assert.deepEqual(errors, []);
   console.log(
     "Optimization UI: persistent multi-folder lists, unique-model sharing, measured progress, plan edits, review-only launch, verification, cleanup, and viewport checks passed.",

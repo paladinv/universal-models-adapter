@@ -13,7 +13,7 @@ struct LocalModel: Identifiable {
   let bytes: Int64
   var id: URL { url }
   var name: String { url.lastPathComponent }
-  var format: String { url.pathExtension.lowercased() == "gguf" ? "GGUF" : "SafeTensors / MLX" }
+  var format: String { url.lastPathComponent == "uma-setup.json" ? "Complete media setup" : url.pathExtension.uppercased() }
 }
 
 @MainActor
@@ -66,7 +66,7 @@ final class Library: ObservableObject {
           else { throw CocoaError(.fileReadNoPermission) }
           var list: [LocalModel] = []
           for case let url as URL in files
-          where ["gguf", "safetensors"].contains(url.pathExtension.lowercased()) {
+          where ModelBundles.weight(url.lastPathComponent) || url.lastPathComponent == "uma-setup.json" {
             let values = try url.resourceValues(forKeys: Set(keys))
             if values.isRegularFile == true {
               list.append(LocalModel(url: url, bytes: Int64(values.fileSize ?? 0)))
@@ -196,20 +196,28 @@ final class Library: ObservableObject {
   }
 }
 
+struct RemoteMedia: Decodable { let modality: String; let role: String; let family: String? }
 struct RemoteModel: Decodable, Identifiable {
   let id: String
   let name: String
   let format: String
   let bytes: Int64
+  let media: RemoteMedia?
 }
 struct RemoteJob: Decodable, Identifiable {
   let id: String
   let state: String
   let model: RemoteModel
 }
+struct RemoteSetup: Decodable, Identifiable { let id: String; let name: String; let modality: String; let family: String }
+struct RemoteSetupCheck: Decodable { let ready: Bool; let issues: [String]; let unknown: [String] }
+struct RemoteSetupEntry: Decodable { let setup: RemoteSetup; let check: RemoteSetupCheck }
+struct RemoteGeneration: Decodable, Identifiable { let id: String; let setup: RemoteSetup; let runtime: String; let state: String }
+struct RemoteMediaOverview: Decodable { let setups: [RemoteSetupEntry]; let jobs: [RemoteGeneration] }
 struct RemoteCatalog: Decodable {
   let models: [RemoteModel]
   let jobs: [RemoteJob]
+  let media: RemoteMediaOverview?
 }
 struct PairResponse: Decodable { let token: String }
 
@@ -255,6 +263,8 @@ final class Companion: ObservableObject {
   @Published var code = ""
   @Published var models: [RemoteModel] = []
   @Published var jobs: [RemoteJob] = []
+  @Published var mediaSetups: [RemoteSetupEntry] = []
+  @Published var mediaJobs: [RemoteGeneration] = []
   @Published var status = "Pair with the HTTPS address of your desktop on LAN or private VPN."
   @Published var busy = false
   private let vault = CredentialVault()
@@ -299,6 +309,8 @@ final class Companion: ObservableObject {
     let catalog = try JSONDecoder().decode(RemoteCatalog.self, from: data)
     models = catalog.models
     jobs = catalog.jobs
+    mediaSetups = catalog.media?.setups ?? []
+    mediaJobs = catalog.media?.jobs ?? []
     status = "Connected to desktop"
   }
   func refresh() { work { try await self.load() } }
@@ -314,6 +326,8 @@ final class Companion: ObservableObject {
       self.vault.remove(self.endpoint)
       self.models = []
       self.jobs = []
+      self.mediaSetups = []
+      self.mediaJobs = []
       self.status = "Pairing removed"
     }
   }
@@ -423,10 +437,23 @@ struct MainView: View {
             Button("Remove pairing", role: .destructive) { companion.unpair() }
             Text(companion.status).font(.caption).foregroundStyle(.secondary)
           }
+          Section("Desktop media setups") {
+            ForEach(companion.mediaSetups, id: \.setup.id) { entry in
+              VStack(alignment: .leading) {
+                Text(entry.setup.name)
+                Text("\(entry.setup.modality) · \(entry.setup.family) · \(entry.check.ready ? "Ready for runtime validation" : "Needs attention")").font(.caption)
+                ForEach(entry.check.issues + entry.check.unknown, id: \.self) { Text($0).font(.caption).foregroundStyle(.secondary) }
+              }
+            }
+            ForEach(companion.mediaJobs) { job in
+              Text("\(job.setup.name) · \(job.runtime) · \(job.state)").font(.caption)
+            }
+          }
           Section("Desktop models") {
             ForEach(companion.models) { model in
               VStack(alignment: .leading) {
                 Text(model.name)
+                if let media = model.media { Text("\(media.modality) · \(media.role) · \(media.family ?? "Unknown family")").font(.caption) }
                 Text(ByteCountFormatter.string(fromByteCount: model.bytes, countStyle: .file)).font(
                   .caption
                 ).foregroundStyle(.secondary)

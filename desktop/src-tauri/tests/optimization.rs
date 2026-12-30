@@ -688,15 +688,49 @@ fn lmstudio_registration_gives_digest_blobs_a_gguf_extension_and_rolls_back() {
     let library = fixture.dir("library");
     let source = fixture.dir("ollama/blobs");
     gguf(&source.join("sha256-fixture"), 44);
+    // A cache blob has a repository URL but gets its readable filename from
+    // an identical standalone download, without changing either weight file.
+    let blob = source.join("sha256-fixture");
+    let bytes = fs::read(&blob).unwrap();
+    let key = b"general.url";
+    let url = b"https://huggingface.co/quantizer/Readable-Model-GGUF";
+    let mut metadata = Vec::new();
+    metadata.extend_from_slice(&(key.len() as u64).to_le_bytes());
+    metadata.extend_from_slice(key);
+    metadata.extend_from_slice(&8u32.to_le_bytes());
+    metadata.extend_from_slice(&(url.len() as u64).to_le_bytes());
+    metadata.extend_from_slice(url);
+    let mut labeled = bytes[..16].to_vec();
+    labeled.extend_from_slice(&1u64.to_le_bytes());
+    labeled.extend(metadata);
+    labeled.extend_from_slice(&bytes[24..]);
+    fs::write(&blob, labeled).unwrap();
+    let readable = fixture.dir("readable");
+    fs::copy(&blob, readable.join("Readable-Model-Q6_K.gguf")).unwrap();
     let app_folder = fixture.dir("lmstudio-models");
     let plan = optimization::scan_plan(
         &library,
-        vec![ScanFolder {
-            path: source.clone(),
-            app: "Ollama".into(),
-        }],
+        vec![
+            ScanFolder {
+                path: source.clone(),
+                app: "Ollama".into(),
+            },
+            ScanFolder {
+                path: readable.clone(),
+                app: "Custom models".into(),
+            },
+        ],
     )
     .unwrap();
+    let centralization = plan
+        .actions
+        .iter()
+        .find(|a| a.kind == "centralize")
+        .unwrap();
+    assert!(centralization
+        .settings
+        .destination
+        .starts_with("models/quantizer--Readable-Model-Q6_K"));
     let registration = plan
         .actions
         .iter()
@@ -739,7 +773,23 @@ fn lmstudio_registration_gives_digest_blobs_a_gguf_extension_and_rolls_back() {
         "{:?}",
         registered.error
     );
+    let published = catalog(&library).unwrap().models.remove(0);
+    assert!(published
+        .root
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with("quantizer--Readable-Model-Q6_K"));
+    assert_eq!(
+        published.files[0].path,
+        PathBuf::from("Readable-Model-Q6_K.gguf")
+    );
     let attachment = catalog(&library).unwrap().attachments.remove(0);
+    assert!(attachment.root.ends_with("quantizer/Readable-Model-GGUF"));
+    assert!(attachment
+        .entries
+        .iter()
+        .all(|f| f.target.file_name().unwrap() == "Readable-Model-Q6_K.gguf"));
     assert!(attachment
         .entries
         .iter()
@@ -915,4 +965,69 @@ fn native_registration_retries_do_not_replace_changed_tags() {
             .count(),
         1
     );
+}
+
+#[test]
+fn reference_batches_prioritize_duplicates_and_never_select_native_copies() {
+    let (_fixture, _lib, _src, mut plan) = basic();
+    let model = plan.models[0].clone();
+    let central = plan
+        .actions
+        .iter()
+        .find(|a| a.kind == "centralize")
+        .unwrap()
+        .clone();
+    plan.apps = vec![optimization::discovery::App {
+        id: "lmstudio".into(),
+        name: "LM Studio".into(),
+        installed: true,
+        executable: None,
+        evidence: vec![],
+        folders: vec![],
+    }];
+    plan.models.clear();
+    plan.actions.clear();
+    for (key, bytes, duplicate) in [
+        ("duplicate", 8, true),
+        ("unique-a", 20, false),
+        ("unique-b", 20, false),
+    ] {
+        let mut m = model.clone();
+        m.key = key.into();
+        m.copies[0].model.bytes = bytes * 1024u64.pow(3);
+        if duplicate {
+            m.copies.push(m.copies[0].clone());
+        }
+        plan.models.push(m);
+        let mut c = central.clone();
+        c.id = format!("{key}-central");
+        c.model_key = key.into();
+        c.selected = true;
+        plan.actions.push(c.clone());
+        for target in ["lmstudio", "ollama"] {
+            let mut share = c.clone();
+            share.id = format!("{key}-{target}");
+            share.kind = "register".into();
+            share.target_app = Some(target.into());
+            share.depends_on = vec![c.id.clone()];
+            plan.actions.push(share);
+        }
+    }
+    for (index, key) in ["duplicate", "unique-a", "unique-b"].iter().enumerate() {
+        optimization::select_reference_batch(&mut plan, index);
+        let selected: Vec<_> = plan.actions.iter().filter(|a| a.selected).collect();
+        assert_eq!(selected.len(), 2);
+        assert!(selected
+            .iter()
+            .all(|a| a.model_key == *key && a.target_app.as_deref() != Some("ollama")));
+        assert!(selected.iter().any(|a| a.kind == "centralize"));
+        assert!(selected
+            .iter()
+            .any(|a| a.target_app.as_deref() == Some("lmstudio")));
+    }
+    // A suggestion must not reset an action that already has staged results.
+    plan.actions[0].state = "running".into();
+    plan.actions[0].selected = true;
+    optimization::select_reference_batch(&mut plan, 2);
+    assert!(plan.actions[0].selected);
 }

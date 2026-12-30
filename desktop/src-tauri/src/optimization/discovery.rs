@@ -85,7 +85,7 @@ pub fn discover_at(home: &Path) -> Vec<App> {
             }
         }
     }
-    specs
+    let mut result: Vec<App> = specs
         .into_iter()
         .map(|(id, name, roots, executables)| {
             let executable = crate::benchmark::find_executable(&executables);
@@ -147,5 +147,23 @@ pub fn discover_at(home: &Path) -> Vec<App> {
                 folders,
             }
         })
-        .collect()
+        .collect();
+    for app in crate::media::apps::discovered(home) {
+        if let Some(existing) = result.iter_mut().find(|existing| existing.id == app.id) {
+            existing.installed |= app.installed;
+            for evidence in app.evidence {
+                if !existing.evidence.contains(&evidence) {
+                    existing.evidence.push(evidence);
+                }
+            }
+            for folder in app.folders {
+                if !existing.folders.iter().any(|f| f.path == folder.path) {
+                    existing.folders.push(folder);
+                }
+            }
+        } else {
+            result.push(app);
+        }
+    }
+    result
 }

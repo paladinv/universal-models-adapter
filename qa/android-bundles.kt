@@ -23,5 +23,13 @@ fun main() {
     check(runCatching { copyAndHash(before.inputStream(), expectedBytes = 99) }.isFailure)
     val snapshot = HubSnapshot("a".repeat(40), "test", valid.map { HubFile(it, 32, null) })
     check(ModelBundles.selection(snapshot, valid.first()).map { it.path } == valid)
+    val header = """{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}""".toByteArray()
+    val media = ByteBuffer.allocate(8 + header.size + 4).order(ByteOrder.LITTLE_ENDIAN).putLong(header.size.toLong()).put(header).putInt(0).array()
+    ModelBundles.validate(listOf("vae.safetensors"), { media.inputStream() }, { media.size.toLong() })
+    val manifest = """{"schema_version":1,"components":[{"files":["vae.safetensors"],"optional":false}]}""".toByteArray()
+    val inputs = mapOf("vae.safetensors" to media, "uma-setup.json" to manifest)
+    ModelBundles.validate(inputs.keys, { inputs.getValue(it).inputStream() }, { inputs.getValue(it).size.toLong() })
+    val broken = """{"schema_version":1,"components":[{"files":["missing.safetensors"],"optional":false}]}""".toByteArray()
+    check(runCatching { ModelBundles.validate(inputs.keys, { if (it == "uma-setup.json") broken.inputStream() else media.inputStream() }, { inputs.getValue(it).size.toLong() }) }.isFailure)
     println("Passed production Kotlin split-shard, unsafe-path, duplicate, and verified-stream checks.")
 }

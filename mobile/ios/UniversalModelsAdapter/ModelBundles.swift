@@ -51,7 +51,7 @@ enum ModelBundles {
   static func eligible(_ path: String) -> Bool {
     let url = URL(fileURLWithPath: path)
     return [
-      "gguf", "safetensors", "json", "model", "txt", "jinja", "tiktoken", "vocab", "md", "bpe",
+      "gguf", "safetensors", "ckpt", "pt", "pth", "bin", "onnx", "yaml", "yml", "index", "json", "model", "txt", "jinja", "tiktoken", "vocab", "md", "bpe",
     ]
     .contains(url.pathExtension.lowercased())
       || url.lastPathComponent.uppercased().hasPrefix("LICENSE")
@@ -59,7 +59,7 @@ enum ModelBundles {
 
   static func weight(_ path: String) -> Bool {
     let path = path.lowercased()
-    return path.hasSuffix(".gguf") || path.hasSuffix(".safetensors")
+    return ["gguf", "safetensors", "ckpt", "pt", "pth", "bin", "onnx"].contains((path as NSString).pathExtension)
   }
 
   static func split(_ name: String) -> (String, Int, Int)? {
@@ -73,6 +73,14 @@ enum ModelBundles {
 
   static func selection(_ snapshot: HubSnapshot, variant: String) throws -> [HubFile] {
     let supported = snapshot.siblings.filter { safePath($0.id) && eligible($0.id) }
+    if variant.hasPrefix("media:") {
+      guard let data = String(variant.dropFirst(6)).data(using: .utf8),
+        let names = try JSONSerialization.jsonObject(with: data) as? [String],
+        !names.isEmpty, Set(names).count == names.count,
+        names.allSatisfy({ name in supported.contains(where: { $0.id == name }) })
+      else { throw BundleFailure("Choose supported media files and dependencies.") }
+      return names.compactMap { name in supported.first(where: { $0.id == name }) }
+    }
     if variant.isEmpty {
       let files = supported.filter { !$0.id.lowercased().hasSuffix(".gguf") }
       guard files.contains(where: { $0.id.lowercased().hasSuffix(".safetensors") }) else {
@@ -120,6 +128,12 @@ enum ModelBundles {
         guard header.prefix(4) == Data("GGUF".utf8), [2, 3].contains(header[4]),
           header[5...7].allSatisfy({ $0 == 0 }), size > 24
         else { throw BundleFailure("Invalid GGUF header: \(path)") }
+      } else if !path.lowercased().hasSuffix(".safetensors") {
+        let valid = path.lowercased().hasSuffix(".onnx") ? header[0] == 8 :
+          header.prefix(4) == Data([0x50, 0x4b, 3, 4]) ||
+          (header[0] == 0x80 && (2...5).contains(header[1])) ||
+          header == Data("SQLite f".utf8)
+        guard valid, size > 16 else { throw BundleFailure("Unrecognized media checkpoint container: \(path)") }
       } else {
         let length = header.enumerated().reduce(UInt64(0)) {
           $0 | (UInt64($1.element) << ($1.offset * 8))
@@ -147,6 +161,27 @@ enum ModelBundles {
         Set(members.map { $0.1 }) == Set(1...total)
       else { throw BundleFailure("Missing GGUF shards for \(prefix).") }
     }
+    for manifest in paths.filter({ $0.hasSuffix("uma-setup.json") || $0.hasSuffix("model_index.json") }) {
+      let url = try open(manifest)
+      guard (try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? Int.max) <= 16_777_216,
+        let value = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any]
+      else { throw BundleFailure("Invalid setup or pipeline manifest.") }
+      let parent = (manifest as NSString).deletingLastPathComponent
+      let prefix = parent.isEmpty ? "" : parent + "/"
+      if manifest.hasSuffix("uma-setup.json") {
+        guard value["schema_version"] as? Int == 1, let components = value["components"] as? [[String: Any]], !components.isEmpty else { throw BundleFailure("Unsupported setup manifest.") }
+        for component in components where component["optional"] as? Bool != true {
+          guard let members = component["files"] as? [String], !members.isEmpty,
+            members.allSatisfy({ safePath($0) && files.contains(prefix + $0) })
+          else { throw BundleFailure("A required setup component is missing.") }
+        }
+      } else {
+        for (name, item) in value where !name.hasPrefix("_") {
+          guard let pair = item as? [Any], pair.contains(where: { !($0 is NSNull) }) else { continue }
+          guard safePath(name), paths.contains(where: { $0.hasPrefix(prefix + name + "/") }) else { throw BundleFailure("Missing pipeline component: \(name)") }
+        }
+      }
+    }
     let indexPaths = paths.filter { $0.hasSuffix(".safetensors.index.json") }
     var indexed = Set<String>()
     for path in indexPaths {
@@ -166,11 +201,6 @@ enum ModelBundles {
       }
     }
     for path in weights where path.hasSuffix(".safetensors") {
-      let parent = (path as NSString).deletingLastPathComponent
-      guard
-        files.contains(parent.isEmpty ? "config.json" : parent + "/config.json")
-          || files.contains("config.json")
-      else { throw BundleFailure("The SafeTensors checkpoint needs its config.json.") }
       if path.range(of: #"-[0-9]{5}-of-[0-9]{5}\.safetensors$"#, options: .regularExpression)
         != nil,
         !indexed.contains(path)

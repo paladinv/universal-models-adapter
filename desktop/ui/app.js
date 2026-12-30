@@ -76,10 +76,29 @@ const esc = (value) =>
 const badge = (text, cls = "") =>
   `<span class="badge ${cls}">${esc(text)}</span>`;
 const titles = {
+  media: [
+    "Image models",
+    "Manage image assets, setups, sharing, and generation.",
+  ],
+  video: [
+    "Video models",
+    "Manage video assets, setups, sharing, and generation.",
+  ],
+  audio: [
+    "Audio models",
+    "Manage audio and speech assets, setups, sharing, and generation.",
+  ],
+  "media-optimization": [
+    "Optimize media models",
+    "Review centralization of image, video, and audio assets.",
+  ],
   overview: ["Overview", "View your library, storage, and migration activity."],
-  library: ["Models", "Discover, inspect and consolidate your AI models."],
+  library: [
+    "LLM models",
+    "Manage language models and shared text encoders. Media generation has dedicated workspaces.",
+  ],
   optimization: [
-    "Optimize existing models",
+    "Optimize language models",
     "Scan your apps, review a suggested plan, and centralize compatible models.",
   ],
   duplicates: [
@@ -167,6 +186,7 @@ async function chooseLibrary() {
     return;
   }
   if (
+    mediaState.running ||
     state.playground.running ||
     state.benchmark.running ||
     state.downloading ||
@@ -213,7 +233,9 @@ async function scanModelFolders(folders) {
   const models = new Map();
   const warnings = [];
   for (let i = 0; i < roots.length; i++) {
-    notice(`Scanning folder ${i + 1} of ${roots.length}. Large model hashes may take several minutes.`);
+    notice(
+      `Scanning folder ${i + 1} of ${roots.length}. Large model hashes may take several minutes.`,
+    );
     try {
       const result = await invoke("scan_models", { path: roots[i] });
       result.models.forEach((m) => models.set(`${m.root}/${m.id}`, m));
@@ -226,8 +248,14 @@ async function scanModelFolders(folders) {
   const apps = [...new Set(folders.map((f) => f.app).filter(Boolean))];
   state.scanApp = apps.length === 1 ? apps[0] : "";
   state.warnings = warnings;
-  state.page = "library";
-  notice(`Found ${state.scan.length} model bundles across ${roots.length} folders. Review the results before migration.`);
+  if (state.page === "media-optimization")
+    state.page = { image: "media", video: "video", audio: "audio" }[
+      mediaState.workspace || "image"
+    ];
+  else if (!isMediaPage(state.page)) state.page = "library";
+  notice(
+    `Found ${state.scan.filter((m) => !m.media).length} language models and ${state.scan.filter((m) => m.media).length} media assets across ${roots.length} folders. Review each in its workspace before migration.`,
+  );
 }
 
 function modal(markup, confirm, action) {
@@ -294,10 +322,16 @@ async function chooseScanFolders(mode = "duplicates") {
     mode === "models" ? "Scan selected folders" : "Scan for duplicates",
     async () => {
       const folders = selectedScanFolders();
-      if (!folders.length) throw new Error("Add or select at least one source folder.");
+      if (!folders.length)
+        throw new Error("Add or select at least one source folder.");
       if (mode === "models") return scanModelFolders(folders);
-      notice("Scanning for identical model files. Large folders may take several minutes.");
-      state.duplicates = await invoke("scan_duplicates", { library: state.library, folders });
+      notice(
+        "Scanning for identical model files. Large folders may take several minutes.",
+      );
+      state.duplicates = await invoke("scan_duplicates", {
+        library: state.library,
+        folders,
+      });
       state.page = "duplicates";
       notice("");
     },
@@ -307,8 +341,15 @@ async function chooseScanFolders(mode = "duplicates") {
     wireScanFolderList($("#scan-folders"), update);
     $("#confirm-dialog").disabled = !selectedScanFolders().length;
   };
-  $("#add-scan-folder").onclick = () => run(async () => { await addPickedScanFolders(); update(true); });
-  $("#add-detected-folders").onclick = () => { addScanFolders(detectedScanFolders()); update(true); };
+  $("#add-scan-folder").onclick = () =>
+    run(async () => {
+      await addPickedScanFolders();
+      update(true);
+    });
+  $("#add-detected-folders").onclick = () => {
+    addScanFolders(detectedScanFolders());
+    update(true);
+  };
   update();
 }
 
@@ -371,23 +412,31 @@ async function previewMigration(copies) {
     () => jobAction(job.id, "apply"),
   );
 }
-function modelRows(models, detected) {
-  const filtered = models.filter((m) =>
-    `${m.name} ${format(m.format)}`
-      .toLowerCase()
-      .includes(state.filter.toLowerCase()),
+function modelRows(models, detected, accepts = isLanguageAsset) {
+  const filtered = models.filter(
+    (m) =>
+      accepts(m) &&
+      `${m.name} ${format(m.format)} ${m.media?.modality || ""} ${m.media?.role || ""} ${m.media?.family || ""}`
+        .toLowerCase()
+        .includes(state.filter.toLowerCase()),
   );
   return filtered.length
-    ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Model</th><th>Format</th><th>Size</th><th>Action</th></tr></thead><tbody>${filtered.map((m) => `<tr><td><strong>${esc(m.name)}</strong><br><small>${esc(m.root)}</small></td><td>${badge(format(m.format))}</td><td>${size(m.bytes)}</td><td class="actions"><button class="secondary" data-detail="${models.indexOf(m)}" data-source="${detected ? "scan" : "catalog"}">Details</button>${detected ? `<button class="primary" data-migrate="${models.indexOf(m)}">Preview</button>` : `<button class="primary" data-attach="${models.indexOf(m)}">Share with app</button>`}</td></tr>`).join("")}</tbody></table></div>`
+    ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Model</th><th>Format</th><th>Size</th><th>Action</th></tr></thead><tbody>${filtered.map((m) => `<tr><td><strong>${esc(m.name)}</strong>${modelUseMarkup(m)}<br><small>${esc(m.root)}</small></td><td>${badge(format(m.format))}</td><td>${size(m.bytes)}</td><td class="actions"><button class="secondary" data-detail="${models.indexOf(m)}" data-source="${detected ? "scan" : "catalog"}">Details</button>${!detected && !m.media && isSharedEncoder(m) ? `<button class="secondary" data-share-encoder="${esc(m.id)}">Share encoder with media app</button>` : ""}${detected ? `<button class="primary" data-migrate="${models.indexOf(m)}">Preview</button>` : `<button class="primary" data-attach="${models.indexOf(m)}">Share with app</button>`}</td></tr>`).join("")}</tbody></table></div>`
     : empty(
         "No models to display",
         "Scan a folder or select a different search term.",
       );
 }
 function library() {
-  return `<div class="panel"><div class="panel-header"><h2>Discovered models</h2><div class="actions">${state.duplicates ? button("view-duplicates", "Duplicate scan results") : ""}<input id="search" class="search" placeholder="Search models" aria-label="Search models" value="${esc(state.filter)}"></div></div>${state.warnings.length ? `<div class="warning">${state.warnings.map(esc).join("<br>")}</div>` : ""}${modelRows(state.scan, true)}</div><div class="panel"><div class="panel-header"><h2>Central library</h2><div class="actions">${button("download-model", "Download model", "primary")}${button("choose-library", state.library ? "Change folder" : "Choose folder")}</div></div>${modelRows(state.catalog.models, false)}</div><article class="panel"><div class="panel-header"><h2>Managed engine references</h2>${button("verify-health", "Verify library")}</div>${
+  return `<div class="panel"><div class="panel-header"><h2>Discovered models</h2><div class="actions">${state.duplicates ? button("view-duplicates", "Duplicate scan results") : ""}<input id="search" class="search" placeholder="Search models" aria-label="Search models" value="${esc(state.filter)}"></div></div>${state.warnings.length ? `<details class="warning"><summary>Scan notes (${state.warnings.length})</summary><ul>${state.warnings.map((warning) => `<li>${esc(warning)}</li>`).join("")}</ul></details>` : ""}${modelRows(state.scan, true)}</div><div class="panel"><div class="panel-header"><h2>Central library</h2><div class="actions">${button("download-model", "Download model", "primary")}${button("choose-library", state.library ? "Change folder" : "Choose folder")}</div></div>${modelRows(state.catalog.models, false)}</div><article class="panel"><div class="panel-header"><h2>Managed engine references</h2>${button("verify-health", "Verify library")}</div>${
     (state.catalog.attachments || [])
-      .filter((a) => a.state !== "detached")
+      .filter(
+        (a) =>
+          a.state !== "detached" &&
+          state.catalog.models.some(
+            (m) => m.id === a.model_id && isLanguageAsset(m),
+          ),
+      )
       .map(
         (a) =>
           `<div class="row"><div class="grow"><strong>${esc(a.model_name)}</strong><small>${esc(a.root)} · ${esc(a.state)}</small></div><div class="actions"><button class="secondary" data-ref="${a.id}" data-ref-action="attach">Repair / resume</button><button class="danger" data-ref="${a.id}" data-ref-action="detach">Detach</button></div></div>`,
@@ -1283,10 +1332,9 @@ function benchmarkModelKey(model) {
 function benchmarkModels() {
   return [
     ...new Map(
-      [...state.catalog.models, ...state.scan].map((model) => [
-        benchmarkModelKey(model),
-        model,
-      ]),
+      [...state.catalog.models, ...state.scan]
+        .filter((model) => !model.media)
+        .map((model) => [benchmarkModelKey(model), model]),
     ).values(),
   ];
 }
@@ -1510,10 +1558,13 @@ function wireBenchmarks() {
 }
 
 function navigate(page) {
+  if (isMediaPage(page) && !switchMediaWorkspace(page)) return;
   state.page = page;
   state.filter = "";
   render();
-  if (page === "optimization") void refreshOptimization();
+  if (isMediaPage(page)) void refreshMedia();
+  if (["optimization", "media-optimization"].includes(page))
+    void refreshOptimization();
   if (page === "activity") void refreshDownloads();
   if (page === "unsloth") void refreshUnsloth();
   if (page === "benchmarks") void refreshBenchmarks();
@@ -1541,6 +1592,10 @@ function render() {
   $("#sidebar-path").textContent = state.library || "Choose a folder to start";
   $("#content").innerHTML = {
     overview,
+    media,
+    video: media,
+    audio: media,
+    "media-optimization": optimization,
     optimization,
     library,
     activity,
@@ -1554,6 +1609,7 @@ function render() {
     jobs,
     settings,
   }[state.page]();
+  wireMedia();
   wireOptimization();
   wireUnsloth();
   wireCompanion();
@@ -1561,6 +1617,9 @@ function render() {
   wireComparison();
   wireBenchmarks();
   wirePlayground();
+  $("#media-optimize")?.addEventListener("click", () =>
+    navigate("media-optimization"),
+  );
   $("#choose-library")?.addEventListener("click", () => run(chooseLibrary));
   $("#download-model")?.addEventListener("click", () => run(downloadDialog));
   $("#check-hardware")?.addEventListener("click", () =>
@@ -1619,6 +1678,14 @@ function render() {
           const m = (
             b.dataset.source === "scan" ? state.scan : state.catalog.models
           )[Number(b.dataset.detail)];
+          if (m.media) {
+            modal(
+              `<h2>${esc(m.name)}</h2><p>${esc(m.media.modality)} · ${esc(m.media.role)} · ${esc(m.media.family || "Unknown family")}</p><p>Use the image, video, or audio workspace for setup dependencies, app capabilities, and actual generation validation.</p><div class="stack">${m.files.map((f) => `<p class="path">${esc(f.path)} · ${size(f.bytes)}</p>`).join("")}</div>`,
+              null,
+              null,
+            );
+            return;
+          }
           const compatibility = await invoke("model_compatibility", {
             format: m.format,
           });
@@ -1652,11 +1719,38 @@ function render() {
         })),
   );
   $("#verify-health")?.addEventListener("click", () => run(checkLibraryHealth));
+  document.querySelectorAll("[data-encoder-setup]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        const page = { image: "media", video: "video", audio: "audio" }[
+          b.dataset.encoderModality
+        ];
+        if (!page || !switchMediaWorkspace(page)) return;
+        mediaState.setup = b.dataset.encoderSetup;
+        navigate(page);
+      }),
+  );
+  document.querySelectorAll("[data-share-encoder]").forEach(
+    (b) =>
+      (b.onclick = () =>
+        run(async () => {
+          const asset = state.catalog.models.find(
+            (m) => m.id === b.dataset.shareEncoder,
+          );
+          await refreshMedia();
+          shareMedia(asset);
+        })),
+  );
   document.querySelectorAll("[data-attach]").forEach(
     (b) =>
       (b.onclick = () =>
         run(async () => {
           const model = state.catalog.models[Number(b.dataset.attach)];
+          if (model.media) {
+            await refreshMedia();
+            shareMedia(model);
+            return;
+          }
           const destination = await pick(
             "Choose a compatible engine model folder",
           );
@@ -1767,12 +1861,17 @@ run(async () => {
   const plan = await invoke("optimization_launch_review").catch(() => null);
   if (plan) {
     state.library = plan.library;
-    state.page = "optimization";
+    state.page =
+      plan.models.length && plan.models.every(optimizationIsMedia)
+        ? "media-optimization"
+        : "optimization";
     optimizationState.library = plan.library;
     optimizationState.plan = plan;
     optimizationState.apps = plan.apps;
     optimizationState.reviewOnly = true;
-    seedScanFolders(plan.folders.map((f) => ({ ...f, apps: [f.app], selected: true })));
+    seedScanFolders(
+      plan.folders.map((f) => ({ ...f, apps: [f.app], selected: true })),
+    );
     optimizationState.folders = scanFoldersState.items;
   }
   await refresh();

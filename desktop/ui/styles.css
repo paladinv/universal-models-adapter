@@ -1090,16 +1090,113 @@ dialog::backdrop {
   height: 0.7rem;
   accent-color: var(--mint);
 }
-.operation-progress.has-error progress { accent-color: #ef8585; }
+.operation-progress.has-error progress {
+  accent-color: #ef8585;
+}
 .scan-folder-list .check-row,
 table[aria-label="Model sharing opportunities"] .check-row {
   display: flex;
   align-items: flex-start;
   gap: 10px;
 }
-table[aria-label="Model sharing opportunities"] td { min-width: 150px; }
+table[aria-label="Model sharing opportunities"] td {
+  min-width: 150px;
+}
 table[aria-label="Model sharing opportunities"] td:first-child {
   min-width: 220px;
   max-width: 320px;
   overflow-wrap: anywhere;
 }
+/* Media asset and setup controls. */
+.media-component {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 12px 0;
+  padding: 8px;
+  border-bottom: 1px solid var(--border, #ddd);
+}
+.media-component label {
+  flex: 1;
+  min-width: 140px;
+}
+.media-file-list {
+  max-height: 340px;
+  overflow: auto;
+  display: grid;
+  gap: 10px;
+  margin: 16px 0;
+}
+.media-file-list label {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.media-preview {
+  display: block;
+  max-width: 100%;
+  max-height: 65vh;
+  margin: 16px auto;
+}
+#media-generation textarea {
+  min-height: 70px;
+  width: 100%;
+}
+#media-generation .fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+#media-generation .media-wide {
+  grid-column: 1 / -1;
+}
+#media-generation textarea {
+  box-sizing: border-box;
+  color: var(--text, #e4eeea);
+  background: #0e1a1e;
+  border: 1px solid var(--border, #3c4b4e);
+  border-radius: 8px;
+  padding: 12px;
+  font: inherit;
+}
+#media-generation .fields label.media-check {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+}
+#media-generation .media-check input,
+.media-component input[type="checkbox"],
+.media-file-list input[type="checkbox"] {
+  width: auto;
+  flex: none;
+}
+.panel details {
+  margin: 10px 0;
+}
+.panel details pre {
+  max-width: 100%;
+  overflow: auto;
+}
+@media (max-width: 950px) {
+  #media-generation .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Keep the review focused on the current decision; details stay on demand. */
+.opt-review .opt-batch-models { padding-left: 20px; }
+.opt-batch-models li { margin: 14px 0; overflow-wrap: anywhere; }
+.opt-batch-models small, .opt-batches small { display: block; color: var(--muted); margin-top: 5px; }
+.opt-batches { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; margin-top: 16px; }
+.opt-batches > div { border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+.opt-batches button { margin-top: 12px; }
+#opt-model-details > .opt-model { margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--border); }
+#opt-model-details summary { overflow-wrap: anywhere; }
+
+/* Distinct language and media workspaces, with shared library tools. */
+nav { min-height: 0; overflow-y: auto; flex: 1; align-content: start; }
+nav button { padding: 9px 11px; }
+.nav-group-label { color: var(--muted); font-size: 11px; letter-spacing: .07em; text-transform: uppercase; padding: 14px 11px 3px; }
+.sidebar-foot { flex-shrink: 0; margin-top: 14px; }
+.brand { margin-bottom: 20px; }

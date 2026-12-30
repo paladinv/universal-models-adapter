@@ -62,6 +62,47 @@ fn tokenizer_only_gguf_is_not_offered_as_an_inference_model() {
 }
 
 #[test]
+fn hugging_face_snapshot_names_preserve_repository_and_explicit_variants() {
+    let f = Fixture::new();
+    let revision = "92741c5b07d085ff840e26fea8ce43110b87852f";
+    let snapshot = f.dir(&format!(
+        "hub/models--gradium--phonon-31m-en/snapshots/{revision}"
+    ));
+    fs::write(
+        snapshot.join("config.json"),
+        r#"{"architectures":["GradiumPhononTTSForConditionalGeneration"]}"#,
+    )
+    .unwrap();
+    safetensors(&snapshot.join("model.safetensors"));
+    gguf(&snapshot.join("Phonon-Q8_0.gguf"), 9);
+    let before = hash_file(&snapshot.join("model.safetensors")).unwrap();
+    let result = scan(&f.0.join("hub")).unwrap();
+    assert!(result.warnings.is_empty());
+    let model = result
+        .models
+        .iter()
+        .find(|m| m.format == Format::SafeTensors)
+        .unwrap();
+    assert_eq!(model.name, "gradium/phonon-31m-en");
+    assert_eq!(model.root, snapshot.canonicalize().unwrap());
+    assert!(result.models.iter().any(|m| m.name == "Phonon-Q8_0.gguf"));
+    assert_eq!(
+        hash_file(&snapshot.join("model.safetensors")).unwrap(),
+        before
+    );
+    let library = f.dir("library");
+    let migration = preview(&library, model).unwrap();
+    assert_eq!(migration.model.name, "gradium/phonon-31m-en");
+    assert!(snapshot.join("model.safetensors").is_file());
+
+    let ordinary = f.dir(&format!("ordinary/{revision}"));
+    fs::write(ordinary.join("config.json"), "{}").unwrap();
+    safetensors(&ordinary.join("model.safetensors"));
+    let ordinary = scan(&ordinary).unwrap();
+    assert_eq!(ordinary.models[0].name, revision);
+}
+
+#[test]
 fn guided_migration_preserves_source_and_releases_only_verified_duplicates() {
     let f = Fixture::new();
     let a = f.dir("lmstudio").join("model.gguf");

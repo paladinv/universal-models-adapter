@@ -159,7 +159,7 @@ pub(super) fn same_volume(path: &Path, library: &Path) -> Result<bool> {
 }
 
 fn content_key(model: &Bundle) -> Vec<&str> {
-    if model.format == Format::Gguf {
+    if model.format == Format::Gguf || model.media.is_some() {
         let mut hashes: Vec<_> = model.files.iter().map(|file| file.hash.as_str()).collect();
         hashes.sort_unstable();
         hashes

@@ -220,7 +220,7 @@ class MainActivity : Activity() {
         )
         content.addView(
             card("Model files (${models.size})").apply {
-                if (models.isEmpty())addView(label("No files found. Select a folder containing GGUF or SafeTensors weights.", 14f, muted))
+                if (models.isEmpty())addView(label("No model files found. Import a complete model or media setup folder.", 14f, muted))
                 for (m in models) {
                     addView(label(m.name, 15f, bodyColor, true))
                     addView(
@@ -326,9 +326,7 @@ class MainActivity : Activity() {
                     DocumentsContract.Document.MIME_TYPE_DIR
                 ) {
                     collect(root, child, out, seen)
-                } else if (name.endsWith(".gguf", true) ||
-                    name.endsWith(".safetensors", true)
-                ) {
+                } else if (ModelBundles.weight(name) || name == "uma-setup.json") {
                     out.add(Model(name, DocumentsContract.buildDocumentUriUsingTree(root, child), cursor.getLong(3)))
                 }
             }
@@ -430,8 +428,32 @@ class MainActivity : Activity() {
             }.show()
     }
 
+    private fun chooseMediaFiles(client: HubClient, snapshot: HubSnapshot) {
+        val files = snapshot.files.filter { ModelBundles.safePath(it.path) && ModelBundles.eligible(it.path) }
+        val selected = BooleanArray(files.size)
+        AlertDialog.Builder(this).setTitle("Choose one variant and all dependencies")
+            .setMultiChoiceItems(files.map { it.path }.toTypedArray(), selected) { _, index, checked -> selected[index] = checked }
+            .setNegativeButton("Cancel", null).setPositiveButton("Review") { _, _ ->
+                val chosen = files.filterIndexed { index, _ -> selected[index] }
+                if (chosen.isEmpty()) { message("Choose media weights and their required components."); return@setPositiveButton }
+                val bytes = chosen.mapNotNull { it.bytes }.sum()
+                AlertDialog.Builder(this).setTitle("Download media setup")
+                    .setMessage("${chosen.size} files · ${android.text.format.Formatter.formatFileSize(this, bytes)} known\nLicense: ${snapshot.license}\nCommit: ${snapshot.revision}\nInclude the pipeline index, configs, tokenizers, and every required component. Generation memory depends on the full setup.")
+                    .setNegativeButton("Cancel", null).setPositiveButton("Download") { _, _ ->
+                        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(chosen.joinToString("\n") { it.path }.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+                        val name = client.repo.replace("/", "--") + "-" + snapshot.revision.take(12) + "-media-" + digest
+                        transfer { library ->
+                            val byPath = chosen.associateBy { it.path }
+                            library.publishBundle(name, chosen.map { it.path }, { path, output -> client.download(byPath.getValue(path), snapshot.revision, output) }, ::transferProgress, resume = byPath)
+                            "Downloaded media bundle $name"
+                        }
+                    }.show()
+            }.show()
+    }
+
     private fun chooseDownload(client: HubClient, snapshot: HubSnapshot) {
         val variants = buildList {
+            add("media")
             if (snapshot.files.any { it.path.endsWith(".safetensors") }) add("")
             addAll(snapshot.files.map { it.path }.filter { it.endsWith(".gguf") && ModelBundles.safePath(it) })
         }
@@ -439,9 +461,10 @@ class MainActivity : Activity() {
             message("This revision has no supported weight files.")
             return
         }
-        val names = variants.map { it.ifEmpty { "Complete SafeTensors / MLX bundle" } }
+        val names = variants.map { if (it == "media") "Choose media components" else it.ifEmpty { "Complete SafeTensors / MLX bundle" } }
         AlertDialog.Builder(this).setTitle("Choose weights").setItems(names.toTypedArray()) { _, index ->
             val variant = variants[index]
+            if (variant == "media") { chooseMediaFiles(client, snapshot); return@setItems }
             val files = try { ModelBundles.selection(snapshot, variant) } catch (error: Exception) {
                 message(error.message ?: "Invalid selection.")
                 return@setItems
@@ -531,6 +554,22 @@ class MainActivity : Activity() {
                 )
             },
         )
+        content.addView(card("Desktop media setups").apply {
+            val media = catalog?.optJSONObject("media")
+            val setups = media?.optJSONArray("setups") ?: JSONArray()
+            for (i in 0 until setups.length()) {
+                val entry = setups.getJSONObject(i)
+                val setup = entry.getJSONObject("setup")
+                val check = entry.getJSONObject("check")
+                addView(label(setup.getString("name"), 15f, bodyColor, true))
+                addView(label("${setup.optString("modality")} · ${setup.optString("family")} · ${if (check.optBoolean("ready")) "Ready for runtime validation" else "Needs attention"}", 12f, muted))
+            }
+            val jobs = media?.optJSONArray("jobs") ?: JSONArray()
+            for (i in 0 until jobs.length()) {
+                val job = jobs.getJSONObject(i)
+                addView(label("${job.getJSONObject("setup").optString("name")} · ${job.optString("runtime")} · ${job.optString("state")}", 12f, muted))
+            }
+        })
         content.addView(
             card("Desktop models").apply {
                 val rows =
@@ -543,6 +582,7 @@ class MainActivity : Activity() {
                 for (i in 0 until rows.length()) {
                     val m = rows.getJSONObject(i)
                     addView(label(m.getString("name"), 15f, bodyColor, true))
+                    m.optJSONObject("media")?.let { identity -> addView(label("${identity.optString("modality")} · ${identity.optString("role")} · ${identity.optString("family", "Unknown family")}", 12f, muted)) }
                     addView(
                         label(
                             android.text.format.Formatter

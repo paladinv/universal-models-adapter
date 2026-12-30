@@ -172,6 +172,30 @@ fn list_with_client(client: &Agent, repo: &str, revision: &str, token: &str) -> 
     })
 }
 pub fn select(repository: &Repository, filename: &str) -> Result<Vec<RemoteFile>> {
+    if let Some(selection) = filename.strip_prefix("media:") {
+        let names: Vec<String> = serde_json::from_str(selection)?;
+        if names.is_empty() || names.len() > 10000 {
+            return Err("Select media weights and their required component files".into());
+        }
+        let unique: std::collections::BTreeSet<_> = names.iter().collect();
+        if unique.len() != names.len() {
+            return Err("Duplicate download selection".into());
+        }
+        return names
+            .iter()
+            .map(|name| {
+                if !safe_relative(Path::new(name)) || !crate::media::eligible(Path::new(name)) {
+                    return Err("Unsupported or unsafe media file".into());
+                }
+                repository
+                    .files
+                    .iter()
+                    .find(|f| &f.name == name)
+                    .cloned()
+                    .ok_or_else(|| "Selected media file is not in the pinned repository".into())
+            })
+            .collect();
+    }
     if !filename.is_empty() {
         let selected = repository
             .files

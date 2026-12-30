@@ -56,6 +56,35 @@ fn skip(file: &mut File, kind: u32, depth: u8) -> Result<()> {
     file.seek(SeekFrom::Current(bytes))?;
     Ok(())
 }
+pub(super) fn gguf_labels(path: &Path) -> Result<BTreeMap<String, String>> {
+    let mut file = File::open(path)?;
+    let mut magic = [0; 4];
+    file.read_exact(&mut magic)?;
+    if &magic != b"GGUF" || !matches!(u32le(&mut file)?, 2 | 3) {
+        return fail("Invalid GGUF header");
+    }
+    u64le(&mut file)?;
+    let fields = u64le(&mut file)?;
+    if fields > 100_000 {
+        return fail("Too many GGUF metadata fields");
+    }
+    let mut labels = BTreeMap::new();
+    for _ in 0..fields {
+        let key = string(&mut file)?;
+        let kind = u32le(&mut file)?;
+        if kind == 8
+            && matches!(
+                key.as_str(),
+                "general.name" | "general.author" | "general.url" | "general.source.url"
+            )
+        {
+            labels.insert(key, string(&mut file)?);
+        } else {
+            skip(&mut file, kind, 0)?;
+        }
+    }
+    Ok(labels)
+}
 fn gguf_properties(path: &Path) -> Result<(bool, String)> {
     let mut file = File::open(path)?;
     file.seek(SeekFrom::Start(8))?;

@@ -19,7 +19,7 @@ internal data class HubFile(val path: String, val bytes: Long?, val sha256: Stri
 internal data class HubSnapshot(val revision: String, val license: String, val files: List<HubFile>)
 
 internal object ModelBundles {
-    private val extensions = setOf("gguf", "safetensors", "json", "model", "txt", "jinja", "tiktoken", "vocab", "md", "bpe")
+    private val extensions = setOf("gguf", "safetensors", "ckpt", "pt", "pth", "bin", "onnx", "yaml", "yml", "index", "json", "model", "txt", "jinja", "tiktoken", "vocab", "md", "bpe")
     private val splitName = Regex("(.*)-([0-9]{5})-of-([0-9]{5})\\.gguf")
     private val numberedSafe = Regex(".*-[0-9]{5}-of-[0-9]{5}\\.safetensors")
     private data class Part(val prefix: String, val index: Int, val total: Int)
@@ -34,7 +34,7 @@ internal object ModelBundles {
         return name.substringAfterLast('.', "").lowercase() in extensions || name.uppercase().startsWith("LICENSE")
     }
 
-    fun weight(path: String) = path.endsWith(".gguf", true) || path.endsWith(".safetensors", true)
+    fun weight(path: String) = path.substringAfterLast('.').lowercase() in setOf("gguf", "safetensors", "ckpt", "pt", "pth", "bin", "onnx")
     fun isSplit(path: String) = splitName.matches(path)
     private fun split(path: String) = splitName.matchEntire(path)?.destructured?.let { (prefix, index, total) ->
         Part(prefix, index.toInt(), total.toInt())
@@ -42,6 +42,12 @@ internal object ModelBundles {
 
     fun selection(snapshot: HubSnapshot, variant: String): List<HubFile> {
         val supported = snapshot.files.filter { safePath(it.path) && eligible(it.path) }
+        if (variant.startsWith("media:")) {
+            val selected = org.json.JSONArray(variant.removePrefix("media:"))
+            val names = (0 until selected.length()).map { selected.getString(it) }
+            require(names.isNotEmpty() && names.distinct().size == names.size) { "Choose media files and required dependencies." }
+            return names.map { name -> supported.firstOrNull { it.path == name } ?: error("Unsupported media file.") }
+        }
         if (variant.isEmpty()) {
             return supported.filterNot { it.path.endsWith(".gguf", true) }.also { files ->
                 require(files.any { it.path.endsWith(".safetensors", true) }) { "This revision has no SafeTensors checkpoint." }
@@ -80,6 +86,12 @@ internal object ModelBundles {
                     val version = ByteBuffer.wrap(header, 4, 4).order(ByteOrder.LITTLE_ENDIAN).int
                     require(String(header, 0, 4, Charsets.US_ASCII) == "GGUF" && version in 2..3 &&
                         input.readN(17).size == 17) { "Invalid GGUF header: $path" }
+                } else if (!path.endsWith(".safetensors", true)) {
+                    val valid = if (path.endsWith(".onnx", true)) header[0] == 8.toByte() else
+                        header.take(4) == listOf(0x50.toByte(), 0x4b.toByte(), 3.toByte(), 4.toByte()) ||
+                        (header[0] == 0x80.toByte() && header[1].toInt() in 2..5) ||
+                        String(header, Charsets.US_ASCII) == "SQLite f"
+                    require(valid && size(path)?.let { it > 16 } != false) { "Unrecognized media checkpoint container: $path" }
                 } else {
                     val bytes = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).long
                     require(bytes in 2..16_777_216 && size(path)?.let { it - 8 >= bytes } != false) {
@@ -108,6 +120,33 @@ internal object ModelBundles {
             require(total > 0 && members.size == total && members.all { it.total == total } &&
                 members.map { it.index }.toSet() == (1..total).toSet()) { "Missing GGUF shards for $prefix." }
         }
+        for (manifest in paths.filter { it.endsWith("uma-setup.json") || it.endsWith("model_index.json") }) {
+            val value = open(manifest).use { JSONObject(it.readBounded(16_777_216)) }
+            val parent = manifest.substringBeforeLast('/', "")
+            val prefix = if (parent.isEmpty()) "" else "$parent/"
+            if (manifest.endsWith("uma-setup.json")) {
+                require(value.getInt("schema_version") == 1) { "Unsupported setup manifest." }
+                val components = value.getJSONArray("components")
+                require(components.length() > 0) { "Empty setup." }
+                for (i in 0 until components.length()) {
+                    val component = components.getJSONObject(i)
+                    if (component.optBoolean("optional", false)) continue
+                    val members = component.getJSONArray("files")
+                    require(members.length() > 0) { "Empty required component." }
+                    for (j in 0 until members.length()) {
+                        val member = members.getString(j)
+                        require(safePath(member) && prefix + member in names) { "A required setup component is missing." }
+                    }
+                }
+            } else {
+                for (name in value.keys()) {
+                    if (name.startsWith('_')) continue
+                    val pair = value.optJSONArray(name) ?: continue
+                    if ((0 until pair.length()).all { pair.isNull(it) }) continue
+                    require(safePath(name) && paths.any { it.startsWith(prefix + name + "/") }) { "Missing pipeline component: $name" }
+                }
+            }
+        }
         val indexed = mutableSetOf<String>()
         for (index in paths.filter { it.endsWith(".safetensors.index.json") }) {
             val map = open(index).use { JSONObject(it.readBounded(16_777_216)).getJSONObject("weight_map") }
@@ -123,8 +162,6 @@ internal object ModelBundles {
             }
         }
         for (path in weights.filter { it.endsWith(".safetensors", true) }) {
-            val parent = path.substringBeforeLast('/', "")
-            require("config.json" in names || "$parent/config.json" in names) { "The SafeTensors checkpoint needs its config.json." }
             require(!numberedSafe.matches(path) || path in indexed) {
                 "The numbered SafeTensors shard needs a matching index."
             }

@@ -15,6 +15,7 @@ struct BenchmarkTask(Mutex<Option<Arc<AtomicBool>>>);
 struct OptimizationTask(Mutex<Option<Arc<AtomicBool>>>);
 struct PlaygroundTask(Mutex<Option<Arc<AtomicBool>>>, AtomicBool);
 struct Remote(Mutex<Option<uma_core::companion::Companion>>);
+struct MediaTask(Mutex<Option<Arc<AtomicBool>>>);
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -540,6 +541,214 @@ fn hf_selection(
 ) -> Result<Vec<uma_core::download::RemoteFile>, String> {
     uma_core::download::select(&repository, &filename).map_err(error)
 }
+
+fn media_write_access() -> Result<(), String> {
+    if review_launch().is_some() {
+        Err(
+            "This window is for review only; reopen UMA normally before changing media assets"
+                .into(),
+        )
+    } else {
+        Ok(())
+    }
+}
+#[tauri::command]
+async fn media_overview(library: PathBuf) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || uma_core::media::overview(&library).map_err(error))
+        .await
+        .map_err(error)?
+}
+#[tauri::command]
+async fn media_search(query: String, modality: String) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::search(&query, &modality).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn media_output(library: PathBuf, job: String, index: usize) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::output(&library, &job, index).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+fn media_profiles() -> Vec<uma_core::media::apps::Profile> {
+    uma_core::media::apps::profiles()
+}
+#[tauri::command]
+fn media_update_asset(
+    library: PathBuf,
+    id: String,
+    identity: uma_core::media::Identity,
+) -> Result<Bundle, String> {
+    media_write_access()?;
+    uma_core::media::update_identity(&library, &id, identity).map_err(error)
+}
+#[tauri::command]
+fn media_save_setup(
+    library: PathBuf,
+    setup: uma_core::media::Setup,
+) -> Result<uma_core::media::Setup, String> {
+    media_write_access()?;
+    uma_core::media::save_setup(&library, setup).map_err(error)
+}
+#[tauri::command]
+async fn media_estimate(
+    library: PathBuf,
+    setup: uma_core::media::Setup,
+    parameters: uma_core::media::jobs::Parameters,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut value = uma_core::media::jobs::estimate(
+            &setup,
+            &uma_core::catalog(&library).map_err(error)?.models,
+            &parameters,
+        )
+        .map_err(error)?;
+        value["hardware"] = serde_json::to_value(uma_core::hardware::detect()).map_err(error)?;
+        Ok(value)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn media_share_preview(
+    library: PathBuf,
+    asset: String,
+    app: String,
+    destination: PathBuf,
+) -> Result<serde_json::Value, String> {
+    media_write_access()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::apps::share_preview(&library, &asset, &app, &destination).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+fn media_validate(
+    library: PathBuf,
+    setup_id: String,
+    app: String,
+    version: String,
+    evidence: String,
+) -> Result<uma_core::media::jobs::Record, String> {
+    media_write_access()?;
+    uma_core::media::jobs::record_validation(&library, &setup_id, &app, &version, &evidence)
+        .map_err(error)
+}
+#[tauri::command]
+async fn media_generate(
+    library: PathBuf,
+    request: uma_core::media::jobs::Request,
+    task: State<'_, MediaTask>,
+) -> Result<uma_core::media::jobs::Record, String> {
+    media_write_access()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = task.0.lock().map_err(error)?;
+        if active.is_some() {
+            return Err("A media operation is already running".into());
+        }
+        *active = Some(cancel.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::jobs::generate(&library, request, &cancel).map_err(error)
+    })
+    .await
+    .map_err(error);
+    *task.0.lock().map_err(error)? = None;
+    result?
+}
+#[tauri::command]
+async fn media_export(
+    library: PathBuf,
+    setup_id: String,
+    destination: PathBuf,
+) -> Result<PathBuf, String> {
+    media_write_access()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::export_setup(&library, &setup_id, &destination).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn media_derive(
+    library: PathBuf,
+    setup_id: String,
+    recipe: String,
+    executable: PathBuf,
+    task: State<'_, MediaTask>,
+) -> Result<uma_core::media::jobs::Record, String> {
+    media_write_access()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = task.0.lock().map_err(error)?;
+        if active.is_some() {
+            return Err("A media operation is already running".into());
+        }
+        *active = Some(cancel.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::jobs::derive(&library, &setup_id, &recipe, &executable, &cancel)
+            .map_err(error)
+    })
+    .await
+    .map_err(error);
+    *task.0.lock().map_err(error)? = None;
+    result?
+}
+#[tauri::command]
+async fn media_discard_work(
+    library: PathBuf,
+    id: String,
+    task: State<'_, MediaTask>,
+) -> Result<(), String> {
+    media_write_access()?;
+    if task.0.lock().map_err(error)?.is_some() {
+        return Err("Wait for the current media operation to finish".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::jobs::discard_work(&library, &id).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn media_setup_runtime(
+    library: PathBuf,
+    python: PathBuf,
+    task: State<'_, MediaTask>,
+) -> Result<serde_json::Value, String> {
+    media_write_access()?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = task.0.lock().map_err(error)?;
+        if active.is_some() {
+            return Err("A media operation is already running".into());
+        }
+        *active = Some(cancel.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uma_core::media::jobs::setup_runtime(&library, &python, &cancel).map_err(error)
+    })
+    .await
+    .map_err(error);
+    *task.0.lock().map_err(error)? = None;
+    result?
+}
+#[tauri::command]
+fn media_cancel(task: State<'_, MediaTask>) -> Result<(), String> {
+    if let Some(c) = task.0.lock().map_err(error)?.as_ref() {
+        c.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(Jobs(Mutex::new(())))
@@ -547,8 +756,24 @@ fn main() {
         .manage(OptimizationTask(Mutex::new(None)))
         .manage(PlaygroundTask(Mutex::new(None), AtomicBool::new(false)))
         .manage(Remote(Mutex::new(None)))
+        .manage(MediaTask(Mutex::new(None)))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            media_discard_work,
+            media_setup_runtime,
+            media_export,
+            media_derive,
+            media_search,
+            media_output,
+            media_overview,
+            media_profiles,
+            media_update_asset,
+            media_save_setup,
+            media_estimate,
+            media_share_preview,
+            media_validate,
+            media_generate,
+            media_cancel,
             scan_models,
             detect_engines,
             optimization_launch_review,

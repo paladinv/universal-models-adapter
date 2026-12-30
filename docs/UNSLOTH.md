@@ -1,5 +1,7 @@
 # Unsloth Desktop and Studio
 
+For image, video, and audio assets, use **Media models → Share with app → Unsloth Desktop / Studio** for native path-selection guidance. Keep the selected backend's required weights, VAE, encoders/codecs, and LoRAs together in a setup, then record the installed version and an actual generation result through **Record app validation**. This is guided integration; direct automated Unsloth media generation is not implemented. See the [media guide](MEDIA.md).
+
 UMA can discover compatible Unsloth model folders, share inference models through guided folder setup, and keep independent archives of training checkpoints, adapters, and exports. The desktop integration targets macOS and Windows, including Studio in local WSL. Windows/WSL and specific Unsloth Desktop/Studio releases still require validation on those environments.
 
 ## Share inference models

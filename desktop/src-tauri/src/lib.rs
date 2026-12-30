@@ -17,6 +17,9 @@ pub enum Format {
     Gguf,
     SafeTensors,
     Mlx,
+    Checkpoint,
+    Onnx,
+    DrawThings,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -40,6 +43,8 @@ pub struct Bundle {
     pub provenance: Option<String>,
     #[serde(default)]
     pub license: Option<String>,
+    #[serde(default)]
+    pub media: Option<media::Identity>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scan {
@@ -93,6 +98,8 @@ pub struct Migration {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Catalog {
+    #[serde(default)]
+    pub model_uses: Vec<media::ModelUse>,
     pub models: Vec<Bundle>,
     pub jobs: Vec<Migration>,
     pub attachments: Vec<Attachment>,
@@ -155,6 +162,37 @@ fn format_file(path: &Path) -> Option<Format> {
     let name = path.file_name()?.to_str()?.to_ascii_lowercase();
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
+    if matches!(
+        path.extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
+        "ckpt" | "pt" | "pth" | "bin"
+    ) {
+        let mut header = [0; 16];
+        file.read_exact(&mut header).ok()?;
+        if &header == b"SQLite format 3\0" {
+            return Some(Format::DrawThings);
+        }
+        if header.starts_with(b"PK\x03\x04")
+            || header.starts_with(&[0x80, 2])
+            || header.starts_with(&[0x80, 3])
+            || header.starts_with(&[0x80, 4])
+            || header.starts_with(&[0x80, 5])
+        {
+            return Some(Format::Checkpoint);
+        }
+        return None;
+    }
+    if name.ends_with(".onnx") && len > 16 {
+        let mut header = [0; 2];
+        file.read_exact(&mut header).ok()?;
+        if header[0] == 8 && header[1] > 0 {
+            return Some(Format::Onnx);
+        }
+        return None;
+    }
     if name.ends_with(".gguf") || name.starts_with("sha256-") {
         let mut header = [0; 24];
         if file.read_exact(&mut header).is_ok()
@@ -234,6 +272,28 @@ fn safe_relative(path: &Path) -> bool {
     !path.as_os_str().is_empty() && path.components().all(|c| matches!(c, Component::Normal(_)))
 }
 
+fn bundle_display_name(root: &Path, name: String) -> String {
+    // A Hugging Face snapshot directory is a revision, not the model's name.
+    // Keep explicit filenames (including quantization variants) unchanged.
+    if name == model_name(root)
+        && root
+            .parent()
+            .is_some_and(|p| p.file_name().is_some_and(|n| n == "snapshots"))
+    {
+        root.parent()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_prefix("models--"))
+            .and_then(|n| n.split_once("--"))
+            .filter(|(owner, model)| !owner.is_empty() && !model.is_empty())
+            .map(|(owner, model)| format!("{owner}/{model}"))
+            .unwrap_or(name)
+    } else {
+        name
+    }
+}
+
 fn bundle_from(
     root: &Path,
     paths: Vec<PathBuf>,
@@ -242,6 +302,7 @@ fn bundle_from(
     boundary: &Path,
 ) -> Result<Bundle> {
     let root = root.canonicalize()?;
+    let name = bundle_display_name(&root, name);
     let mut files = Vec::new();
     let mut unique = BTreeSet::new();
     let mut paths = paths;
@@ -266,6 +327,7 @@ fn bundle_from(
         .collect();
     let id = hex::encode(Sha256::digest(serde_json::to_vec(&entries)?));
     let bytes = files.iter().map(|file| file.bytes).sum();
+    let media = media::identify(&root, &files, &format);
     Ok(Bundle {
         id,
         name,
@@ -276,6 +338,7 @@ fn bundle_from(
         source_boundary: Some(boundary.to_owned()),
         provenance: None,
         license: None,
+        media,
     })
 }
 
@@ -360,12 +423,27 @@ pub fn scan(root: &Path) -> Result<Scan> {
     scan_excluding(root, None)
 }
 
+fn scan_path_error(path: &Path, error: &std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::PermissionDenied {
+        let guidance = if cfg!(target_os = "macos") {
+            "In UMA, use Scan folders → Add folder to select it directly. If macOS still blocks it, allow Universal Models Adapter in System Settings → Privacy & Security → Full Disk Access, then scan again."
+        } else {
+            "Choose an accessible folder or grant your account read access, then scan again."
+        };
+        format!("Folder access denied: {}. {guidance}", path.display())
+    } else {
+        format!("{}: {error}", path.display())
+    }
+}
+
 fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
     progress::phase(format!("Finding model bundles in {}", root.display()));
-    let canonical = root.canonicalize()?;
+    let canonical = root.canonicalize().map_err(|e| scan_path_error(root, &e))?;
     let mut models = Vec::new();
     let mut warnings = Vec::new();
     let mut checkpoints = BTreeSet::new();
+    let mut standalone = Vec::new();
+    let mut pipelines = BTreeSet::new();
     let mut gguf_groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for entry in WalkDir::new(&canonical)
         .follow_links(false)
@@ -373,13 +451,18 @@ fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
         .filter_entry(|e| {
             excluded != Some(e.path())
                 && (e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
-                && !(e.file_type().is_dir() && unsloth::is_training_artifact(e.path()))
+                && !(e.file_type().is_dir()
+                    && unsloth::is_training_artifact(e.path())
+                    && !media::media_adapter_directory(e.path()))
         })
     {
         let entry = match entry {
             Ok(v) => v,
             Err(e) => {
-                warnings.push(e.to_string());
+                warnings.push(match (e.path(), e.io_error()) {
+                    (Some(path), Some(error)) => scan_path_error(path, error),
+                    _ => e.to_string(),
+                });
                 continue;
             }
         };
@@ -394,6 +477,9 @@ fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
         if !path.is_file() {
             continue;
         }
+        if path.file_name().is_some_and(|n| n == "model_index.json") {
+            pipelines.insert(path.parent().unwrap().to_owned());
+        }
         match format_file(path) {
             Some(Format::Gguf) => {
                 if let Some(parent) = path.parent() {
@@ -407,6 +493,9 @@ fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
                 if let Some(parent) = path.parent() {
                     checkpoints.insert(parent.to_owned());
                 }
+            }
+            Some(Format::Checkpoint | Format::Onnx | Format::DrawThings) => {
+                standalone.push(path.to_owned())
             }
             _ if path
                 .extension()
@@ -465,11 +554,77 @@ fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
         }
     }
     for directory in checkpoints {
+        if pipelines.iter().any(|p| directory.starts_with(p)) {
+            continue;
+        }
+        let config = media::read_json(&directory.join("config.json"));
+        let language = config
+            .as_ref()
+            .is_some_and(|v| v.get("_class_name").is_none())
+            && !media::media_adapter_directory(&directory);
+        if !language {
+            let entries = fs::read_dir(&directory)?
+                .map(|e| e.map(|e| e.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let mut indexed = BTreeSet::new();
+            for index in entries
+                .iter()
+                .filter(|p| model_name(p).ends_with(".safetensors.index.json"))
+            {
+                match media::indexed_bundle(index, &canonical) {
+                    Ok(model) => {
+                        indexed.extend(model.files.iter().map(|f| model.root.join(&f.path)));
+                        models.push(model);
+                    }
+                    Err(e) => warnings.push(format!("{}: {e}", index.display())),
+                }
+            }
+            for path in entries {
+                if !indexed.contains(&path) && format_file(&path) == Some(Format::SafeTensors) {
+                    standalone.push(path);
+                }
+            }
+            continue;
+        }
         match checkpoint_bundle(&directory, &canonical) {
             Ok(m) => models.push(m),
             Err(e) => warnings.push(format!("{}: {e}", directory.display())),
         }
     }
+    for directory in &pipelines {
+        if pipelines
+            .iter()
+            .any(|p| p != directory && directory.starts_with(p))
+        {
+            continue;
+        }
+        match media::pipeline_bundle(directory, &canonical) {
+            Ok(model) => models.push(model),
+            Err(e) => warnings.push(format!(
+                "{}: {e} Folder: {}",
+                bundle_display_name(directory, model_name(directory)),
+                directory.display()
+            )),
+        }
+    }
+    for path in standalone {
+        if pipelines.iter().any(|p| path.starts_with(p)) {
+            continue;
+        }
+        // Incomplete numbered shards must never be treated as standalone models.
+        let name = model_name(&path);
+        if name.contains("-of-") && name.ends_with(".safetensors") {
+            warnings.push(format!(
+                "Use a complete indexed pipeline/checkpoint for shard {name}"
+            ));
+            continue;
+        }
+        match media::standalone(&path, &canonical) {
+            Ok(model) => models.push(model),
+            Err(e) => warnings.push(format!("{}: {e}", path.display())),
+        }
+    }
+    models.sort_by(|a, b| a.root.cmp(&b.root).then(a.name.cmp(&b.name)));
     Ok(Scan { models, warnings })
 }
 
@@ -603,7 +758,9 @@ pub fn catalog(library: &Path) -> Result<Catalog> {
         .query_map([], |row| row.get::<_, String>(0))?
         .map(|r| Ok(serde_json::from_str(&r?)?))
         .collect::<Result<Vec<_>>>()?;
+    let model_uses = media::model_uses(&root, &models)?;
     Ok(Catalog {
+        model_uses,
         models,
         backup_bytes: guided::backup_bytes(&jobs)
             .saturating_add(optimization::retirement_backup_bytes(&root)?),
@@ -620,7 +777,10 @@ pub fn preview(library: &Path, model: &Bundle) -> Result<Migration> {
 
 fn recheck_model(root: &Path, model: &Bundle) -> Result<Bundle> {
     let source_root = model.root.canonicalize()?;
-    if source_root.ancestors().any(unsloth::is_training_artifact) {
+    if source_root
+        .ancestors()
+        .any(|p| unsloth::is_training_artifact(p) && !media::media_adapter_directory(p))
+    {
         return fail("Use independent Unsloth snapshots for training checkpoints and adapters");
     }
     if source_root.starts_with(root) || model.files.is_empty() {
@@ -634,6 +794,48 @@ fn recheck_model(root: &Path, model: &Bundle) -> Result<Bundle> {
         .canonicalize()?;
     if !source_root.starts_with(&boundary) {
         return fail("Model folder escapes scan boundary");
+    }
+    if model.media.is_some() {
+        let actual = if source_root.join("model_index.json").is_file() {
+            media::pipeline_bundle(&source_root, &boundary)?
+        } else if model.format == Format::Gguf {
+            let mut paths = Vec::new();
+            for f in &model.files {
+                if !safe_relative(&f.path)
+                    || format_file(&source_root.join(&f.path)) != Some(Format::Gguf)
+                {
+                    return fail("Invalid media GGUF bundle");
+                }
+                paths.push(source_root.join(&f.path));
+            }
+            bundle_from(
+                &source_root,
+                paths,
+                model.format.clone(),
+                model.name.clone(),
+                &boundary,
+            )?
+        } else if model.name.ends_with(".safetensors.index.json") {
+            if !safe_relative(Path::new(&model.name)) {
+                return fail("Unsafe index name");
+            }
+            media::indexed_bundle(&source_root.join(&model.name), &boundary)?
+        } else if source_root.join("config.json").is_file()
+            && !source_root.join(&model.name).is_file()
+        {
+            checkpoint_bundle(&source_root, &boundary)?
+        } else {
+            if !safe_relative(Path::new(&model.name))
+                || Path::new(&model.name).components().count() != 1
+            {
+                return fail("Unsafe media asset name");
+            }
+            media::standalone(&source_root.join(&model.name), &boundary)?
+        };
+        if actual.id != model.id {
+            return fail("Media asset changed since scan; scan again");
+        }
+        return Ok(actual);
     }
     let actual = match model.format {
         Format::Gguf => {
@@ -961,6 +1163,7 @@ pub fn finalize(library: &Path, id: &str) -> Result<Migration> {
     if job.verification.iter().any(|check| !check.confirmed) {
         return fail("Confirm successful inference in each application before releasing backups");
     }
+    media::require_dependency_validation(&root, &job.model)?;
     let sources: BTreeSet<_> = job
         .entries
         .iter()
@@ -1164,7 +1367,7 @@ pub fn engines() -> Vec<Engine> {
             "MLX checkpoint on compatible hardware",
         ),
     ];
-    specs
+    let mut result: Vec<Engine> = specs
         .into_iter()
         .map(|(id, name, root, note)| {
             let mut roots = root.iter().cloned().collect::<Vec<_>>();
@@ -1183,7 +1386,13 @@ pub fn engines() -> Vec<Engine> {
                 note: note.into(),
             }
         })
-        .collect()
+        .collect();
+    result.extend(media::apps::discovered(&home).into_iter().map(|app| Engine {
+        id: app.id, name: app.name, detected: app.installed, root: app.folders.iter().find(|f| f.exists).map(|f| f.path.clone()),
+        scan_roots: app.folders.into_iter().filter(|f| f.exists).map(|f| f.path).collect(),
+        note: "Media assets: use Media models for role/family checks, native integration, and generation verification".into(),
+    }));
+    result
 }
 
 pub fn compatibility(format: &Format) -> BTreeMap<String, String> {
@@ -1214,6 +1423,7 @@ pub mod download;
 pub mod guided;
 pub mod hardware;
 mod health;
+pub mod media;
 pub mod optimization;
 pub mod playground;
 pub mod progress;

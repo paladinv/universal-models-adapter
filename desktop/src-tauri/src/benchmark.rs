@@ -112,6 +112,9 @@ pub fn runtime_paths() -> RuntimePaths {
 }
 
 pub(crate) fn model_path(model: &Bundle, runtime: Runtime) -> Result<PathBuf> {
+    if crate::media::is_media(model) {
+        return Err("Use Media models for media generation and benchmarks".into());
+    }
     let expected = match runtime {
         Runtime::LlamaCpp => Format::Gguf,
         Runtime::Mlx => Format::Mlx,

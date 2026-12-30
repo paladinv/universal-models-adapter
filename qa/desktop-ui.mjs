@@ -542,7 +542,7 @@ try {
     "finalize",
     "rollback",
   ]);
-  await button("Models").click();
+  await button("LLM models").click();
   await button("Verify library").click();
   await heading("Library integrity").waitFor();
   const integrity = page.getByRole("dialog");
@@ -582,7 +582,7 @@ try {
     0,
   );
   await integrity.getByRole("button", { name: "Close", exact: true }).click();
-  await button("Benchmarks").click();
+  await button("LLM benchmarks").click();
   await heading("Run a benchmark").waitFor();
   await page.getByLabel(/llama-completion executable/).waitFor();
   assert.equal(
@@ -606,7 +606,7 @@ try {
   await page.getByText("Shared memory", { exact: true }).waitFor();
   await heading("Benchmark history").waitFor();
   await button("View result").waitFor();
-  await button("Playground").click();
+  await button("LLM playground").click();
   await heading("Local model playground").waitFor();
   await page
     .locator('#playground-executable[value="/fixture/bin/llama-server"]')
@@ -629,7 +629,7 @@ try {
   await page.getByText("A rabbit found a garden.", { exact: true }).waitFor();
   await button("New chat").click();
   await heading("Start a conversation").waitFor();
-  await button("Discover models").click();
+  await button("Discover LLMs").click();
   await heading("Popular models").waitFor();
   await heading("qa/download").waitFor();
   assert.equal(

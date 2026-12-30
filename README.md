@@ -6,7 +6,7 @@ A local model library for macOS and Windows, with an iOS 17+ and Android compani
 
 ## Desktop workflow
 
-1. Choose a dedicated central library folder. Use APFS on macOS or NTFS on Windows. The guided duplicate workflow prefers the same volume; **Optimize models** also supports transfers between drives with verified copies and supported references.
+1. Choose a dedicated central library folder. Use APFS on macOS or NTFS on Windows. The guided duplicate workflow prefers the same volume; **Optimize LLMs** also supports transfers between drives with verified copies and supported references.
 2. Open **Overview → Find duplicate models**. Select detected app folders or add folders used by other apps. Results group byte-identical bundles, show which locations are on the library volume, and rank groups by estimated space recovered. Use **Scan folder** for a single model or **Models → Download model** for Hugging Face.
 3. Quit affected apps before staging a migration. Open **Preview migration** to review the participating app paths, staging space, and estimated recovery. Staging links the original paths to verified central files and keeps the independent originals as recovery backups.
 4. Reopen each affected app and generate a short response using the model at its original location. In **Migration history → Verify apps**, save the result for each app, then select **Release backups**. **Undo** restores independent copies when space permits. The central copy stays available.
@@ -15,7 +15,7 @@ A local model library for macOS and Windows, with an iOS 17+ and Android compani
 
 ### Optimize existing downloaded models
 
-Open **Optimize models** to scan LM Studio, Ollama, Unsloth, Hugging Face caches, and custom folders. App installation evidence is shown separately from model folders. Choose the scan roots, then select **Scan and suggest plan**.
+Open **Optimize LLMs** to scan LM Studio, Ollama, Unsloth, Hugging Face caches, and custom folders. App installation evidence is shown separately from model folders. Choose the scan roots, then select **Scan and suggest plan**.
 
 The scan roots form a saved list shared with **Scan folders** and duplicate discovery. Add multiple folders, edit labels, deselect or remove entries; the list persists across launches. The **Use your models across apps** table suggests compatible sharing for unique models as well as duplicates and selects required centralization with each target. Actions show progress bars, with measured file progress when available and indeterminate progress for external tools that do not report a total.
 
@@ -24,6 +24,10 @@ The saved plan includes unique models, exact duplicates, existing central models
 Select **Review and execute** after affected models finish saving and are unloaded. Plans preserve progress and support pause, resume, and source-reference rollback. Record actual inference in each affected app; test image or audio inputs for multimodal outputs. **Release recovery backups** remains a separate action. Originals stay by default; optional retirement applies only to eligible independent source exports after the derived variant is verified.
 
 Use installed converters, or select isolated UMA-managed setup in the plan. Supported recipes include full-precision checkpoints to GGUF, GGUF quantization, Apple Silicon MLX variants, compatible multimodal conversion, and LoRA/IA3 adapter merging with the verified original base. Unsupported combinations show a blocked reason or tool error. Incomplete conversions can be retried or their working files discarded. [Details, limitations, and verification](docs/OPTIMIZATION.md).
+
+### Image, video, and audio models
+
+Open **Image models**, **Video models**, or **Audio models** for model weights, VAEs, LoRAs, encoders, audio components, and complete dependency setups. Scan and consolidate media assets through the existing migration and recovery workflows; download explicitly selected variants, share through native app folders or guided imports, and record actual generation evidence. Each media workspace filters its assets, setups, and history and preserves its own form draft. Media centralization uses **Optimize media**; the LLM pages exclude media assets. The media workspaces include local ComfyUI, A1111-compatible, and Diffusers generation connectors, setup-aware memory estimates, derived variants, and mobile setup export/import. The application capability list covers ComfyUI, Draw Things, A1111, InvokeAI, WanGP, Stability Matrix, Forge, SD.Next, SwarmUI, Diffusers, Stable Audio Tools, AudioCraft, ACE-Step, TTS-WebUI, and RVC. Automation and tested compatibility vary by app and model family. [Media workflows, capabilities, and verification limits](docs/MEDIA.md).
 
 ### Discover models
 
@@ -110,3 +114,5 @@ The Windows setup executable installs for the current user and registers an unin
 Project code and original assets are available under the [MIT and No Claude License](LICENSE). This is a custom license based on MIT, with an additional condition on supplying the project to Anthropic’s Claude models or using it for their training, fine-tuning, or evaluation.
 
 Third-party dependencies retain their own licenses. The included Gradle wrapper carries its Apache 2.0 license in `META-INF/LICENSE`.
+
+Language-model storage and media generation stay separate in the UI while sharing encoder weights. Media setups can bind an existing central language model as a text encoder with explicit revision/tokenizer/precision compatibility evidence. LLM inventory and optimization show dependent setups, and recovery cleanup waits for their generation checks. [Shared encoder dependencies](docs/MEDIA.md#shared-language-and-text-encoding-weights).

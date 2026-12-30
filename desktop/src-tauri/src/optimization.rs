@@ -201,7 +201,7 @@ pub fn list(library: &Path) -> Result<Vec<Value>> {
     rows.map(|r| { let p: Plan = serde_json::from_str(&r?)?; Ok(json!({"id":p.id,"created":p.created,"state":p.state,"actions":p.actions.len(),"revision":p.revision})) }).collect()
 }
 fn key(model: &Bundle) -> String {
-    if model.format != Format::Gguf {
+    if model.format != Format::Gguf && model.media.is_none() {
         return model.id.clone();
     }
     let mut hashes: Vec<_> = model.files.iter().map(|f| f.hash.as_str()).collect();
@@ -414,13 +414,16 @@ pub fn scan_plan(library: &Path, folders: Vec<guided::ScanFolder>) -> Result<Pla
         let bundle = model.bundle();
         let central = if !model.copies.is_empty() {
             let mut action = new_action("centralize", format!("{}: {}", if model.copies.len()>1 {"Consolidate copies"} else {"Centralize"},bundle.name), "Stage verified central files and preserve existing app paths with references. Recovery backups stay until explicitly cleaned up.",&model.key,true);
-            action.settings.destination = format!("models/{}", bundle.id);
+            action.settings.destination = format!("models/{}", central_model_label(model));
             let id = action.id.clone();
             actions.push(action);
             Some(id)
         } else {
             None
         };
+        if crate::media::is_media(bundle) {
+            continue;
+        }
         let mut convert=new_action("convert",format!("Create optimized variant: {}",bundle.name),"Optional derived variant for selected apps and hardware. Original weights are retained; conversion needs additional working space.",&model.key,false);
         convert.settings.recipe = if ram_bytes.is_some_and(|ram| bundle.bytes < ram / 3) {
             "gguf_q8_0"
@@ -547,9 +550,99 @@ pub fn scan_plan(library: &Path, folders: Vec<guided::ScanFolder>) -> Result<Pla
             action.selected = false;
         }
     }
+    select_reference_batch(&mut plan, 0);
     recalculate(&mut plan)?;
     save(&mut plan)?;
     Ok(plan)
+}
+
+/// Conservative batches: duplicates first, reference sharing next, no native imports.
+/// Selection only; the caller must recalculate and persist the edited draft.
+pub fn select_reference_batch(plan: &mut Plan, index: usize) {
+    let already = |model: &Model, app: &discovery::App| {
+        let normalize = |s: &str| {
+            s.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .collect::<String>()
+                .to_lowercase()
+        };
+        model.copies.iter().any(|c| {
+            c.apps.iter().any(|name| {
+                normalize(name).contains(&normalize(&app.id))
+                    || normalize(name).contains(&normalize(&app.name))
+            })
+        })
+    };
+    let reference = |a: &Action, m: &Model| {
+        a.kind == "register"
+            && a.source_action.is_none()
+            && a.target_app.as_deref() != Some("ollama")
+            && a.blocked_reason.is_none()
+            && plan.apps.iter().any(|app| {
+                Some(&app.id) == a.target_app.as_ref() && app.installed && !already(m, app)
+            })
+    };
+    let mut eligible: Vec<_> = plan
+        .models
+        .iter()
+        .filter(|m| {
+            m.copies.len() > 1
+                || plan
+                    .actions
+                    .iter()
+                    .any(|a| a.model_key == m.key && reference(a, m))
+        })
+        .collect();
+    eligible.sort_by(|a, b| {
+        (b.copies.len() > 1)
+            .cmp(&(a.copies.len() > 1))
+            .then_with(|| a.bundle().bytes.cmp(&b.bundle().bytes))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    let mut batches: Vec<(bool, u64, Vec<String>)> = vec![];
+    for m in eligible {
+        let bytes = if m.central.is_some() {
+            0
+        } else {
+            m.bundle().bytes
+        };
+        let duplicates = m.copies.len() > 1;
+        if batches.last().is_none_or(|(d, n, _)| {
+            *d != duplicates || n.saturating_add(bytes) > 32 * 1024u64.pow(3)
+        }) {
+            batches.push((duplicates, 0, vec![]));
+        }
+        let (_, n, keys) = batches.last_mut().unwrap();
+        *n = n.saturating_add(bytes);
+        keys.push(m.key.clone());
+    }
+    let keys: &[String] = batches
+        .get(index)
+        .map(|(_, _, keys)| keys.as_slice())
+        .unwrap_or(&[]);
+    let selected: Vec<_> = plan
+        .actions
+        .iter()
+        .map(|a| {
+            keys.contains(&a.model_key)
+                && a.blocked_reason.is_none()
+                && (a.kind == "centralize"
+                    || plan
+                        .models
+                        .iter()
+                        .any(|m| m.key == a.model_key && reference(a, m)))
+        })
+        .collect();
+    for (a, selected) in plan.actions.iter_mut().zip(selected) {
+        if matches!(a.state.as_str(), "pending" | "blocked")
+            && a.job_id.is_none()
+            && a.output.is_none()
+            && a.attachment_id.is_none()
+            && a.retired_files.is_empty()
+        {
+            a.selected = selected;
+        }
+    }
 }
 
 /// Format-level candidate only; actual app-version inference remains mandatory.
@@ -1270,7 +1363,32 @@ fn execute_action(plan: &mut Plan, index: usize, cancel: &AtomicBool) -> Result<
                     let relative = entry
                         .destination
                         .strip_prefix(root.join("models").join(&job.model.id))?;
+                    let mut relative = relative.to_owned();
+                    if job.model.format == Format::Gguf {
+                        relative = readable_lmstudio_file(plan, &action, &entry.hash, &relative);
+                        if relative.extension().is_none_or(|ext| ext != "gguf") {
+                            relative.set_extension("gguf");
+                        }
+                    }
                     entry.destination = destination.join(relative);
+                }
+                if job.model.format == Format::Gguf {
+                    for file in &mut job.model.files {
+                        let entry = job
+                            .entries
+                            .iter()
+                            .find(|entry| entry.hash == file.hash)
+                            .ok_or("Published file missing")?;
+                        file.path = entry.destination.strip_prefix(&destination)?.to_owned();
+                    }
+                    if job.model.files.len() == 1 {
+                        job.model.name = job.model.files[0]
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                    }
                 }
                 job.model_folder = Some(destination);
                 save_job(&db(&root)?, &job)?;
@@ -1311,6 +1429,130 @@ fn execute_action(plan: &mut Plan, index: usize, cancel: &AtomicBool) -> Result<
     }
 }
 
+fn central_model_label(model: &Model) -> String {
+    let bundle = model.bundle();
+    if bundle.format != Format::Gguf {
+        return bundle.id.clone();
+    }
+    let labels = bundle
+        .files
+        .iter()
+        .find(|f| !f.path.to_string_lossy().contains("mmproj"))
+        .and_then(|f| conversion::gguf_labels(&bundle.root.join(&f.path)).ok())
+        .unwrap_or_default();
+    let publisher = ["general.url", "general.source.url"]
+        .iter()
+        .find_map(|key| {
+            labels
+                .get(*key)
+                .and_then(|url| url.strip_prefix("https://huggingface.co/"))
+                .and_then(|url| url.split('/').next())
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned)
+        })
+        .or_else(|| labels.get("general.author").cloned())
+        .unwrap_or("Local".into());
+    let name = model
+        .copies
+        .iter()
+        .map(|c| &c.model.name)
+        .find(|name| !name.starts_with("sha256-"))
+        .cloned()
+        .or_else(|| labels.get("general.name").cloned())
+        .unwrap_or("Local-model".into());
+    format!(
+        "{}--{}",
+        label_component(&publisher),
+        label_component(name.trim_end_matches(".gguf"))
+    )
+}
+
+fn label_component(value: &str) -> String {
+    let value: String = value
+        .chars()
+        .take(160)
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let value = value.trim_matches(['.', '-']).to_owned();
+    if value.is_empty() {
+        "Local-model".into()
+    } else {
+        value
+    }
+}
+fn readable_lmstudio_file(plan: &Plan, action: &Action, hash: &str, fallback: &Path) -> PathBuf {
+    if action.source_action.is_none() {
+        if let Some(model) = plan.models.iter().find(|m| m.key == action.model_key) {
+            for copy in &model.copies {
+                if let Some(file) = copy.model.files.iter().find(|f| {
+                    f.hash == hash
+                        && !f
+                            .path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .starts_with("sha256-")
+                }) {
+                    return PathBuf::from(file.path.file_name().unwrap_or_default());
+                }
+            }
+        }
+    }
+    PathBuf::from(fallback.file_name().unwrap_or_default())
+}
+fn lmstudio_labels(plan: &Plan, action: &Action, model: &Bundle) -> (String, String) {
+    let primary = model
+        .files
+        .iter()
+        .find(|f| !f.path.to_string_lossy().contains("mmproj"));
+    let labels = primary
+        .filter(|_| model.format == Format::Gguf)
+        .and_then(|f| conversion::gguf_labels(&model.root.join(&f.path)).ok())
+        .unwrap_or_default();
+    // Publisher is the distributor of these weights, not a base-model author.
+    for key in ["general.url", "general.source.url"] {
+        if let Some(url) = labels
+            .get(key)
+            .and_then(|url| url.strip_prefix("https://huggingface.co/"))
+        {
+            let parts: Vec<_> = url.split('/').collect();
+            if parts.len() >= 2
+                && !parts[0].is_empty()
+                && !parts[1].is_empty()
+                && !parts[0].contains(['?', '#'])
+            {
+                return (
+                    label_component(parts[0]),
+                    label_component(parts[1].split(['?', '#']).next().unwrap_or(parts[1])),
+                );
+            }
+        }
+    }
+    let readable = primary.map(|f| readable_lmstudio_file(plan, action, &f.hash, &f.path));
+    let name = readable
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.starts_with("sha256-"));
+    (
+        labels
+            .get("general.author")
+            .map(|a| label_component(a))
+            .unwrap_or("Local".into()),
+        label_component(
+            &name
+                .or_else(|| labels.get("general.name").cloned())
+                .unwrap_or_else(|| model.name.clone()),
+        ),
+    )
+}
+
 fn register(plan: &mut Plan, index: usize, cancel: &AtomicBool) -> Result<()> {
     let action = plan.actions[index].clone();
     let model = resolved_model(plan, &action)?;
@@ -1330,22 +1572,26 @@ fn register(plan: &mut Plan, index: usize, cancel: &AtomicBool) -> Result<()> {
                 if app_root.starts_with(&plan.library) || plan.library.starts_with(&app_root) {
                     return fail("Choose an LM Studio models folder outside the central library");
                 }
-                let target = safe_store_dir(&app_root, &PathBuf::from("UMA").join(&model.id))?;
+                let (publisher, name) = lmstudio_labels(plan, &action, &model);
+                let target = safe_store_dir(&app_root, &PathBuf::from(publisher).join(name))?;
                 let mut attachment = plan_attachment(&plan.library, &model.id, &target)?;
                 if model.format == Format::Gguf {
                     for entry in &mut attachment.entries {
+                        let readable =
+                            readable_lmstudio_file(plan, &action, &entry.hash, &entry.target);
+                        entry.target.set_file_name(readable);
                         if entry.target.extension().is_none_or(|ext| ext != "gguf") {
                             let mut name =
                                 entry.target.file_name().unwrap_or_default().to_os_string();
                             name.push(".gguf");
                             entry.target.set_file_name(name);
-                            entry.owned=match fs::symlink_metadata(&entry.target) {
+                        }
+                        entry.owned=match fs::symlink_metadata(&entry.target) {
                                 Ok(_) if same_file::is_same_file(&entry.shared,&entry.target).unwrap_or(false)=>false,
                                 Ok(_)=>return fail("LM Studio filename is already occupied; select a different destination"),
                                 Err(e) if e.kind()==std::io::ErrorKind::NotFound=>true,
                                 Err(e)=>return Err(e.into()),
                             };
-                        }
                     }
                     store_attachment(&db(&plan.library)?, &attachment)?;
                 }
@@ -1617,6 +1863,15 @@ fn retire_sources(plan: &mut Plan, index: usize) -> Result<()> {
         );
     }
     let _guard = lock_library(&plan.library)?;
+    let original = plan
+        .models
+        .iter()
+        .find(|m| m.key == action.model_key)
+        .ok_or("Original source missing")?;
+    if !crate::media::uses_for(&plan.library, original.bundle())?.is_empty() {
+        return fail("This source is used by a media setup. Explicitly rebind its encoder dependency and validate generation before retiring the original; chat verification alone is insufficient.");
+    }
+
     if action.retired_files.is_empty() {
         let model = plan
             .models

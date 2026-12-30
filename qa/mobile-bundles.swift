@@ -39,6 +39,14 @@ enum MobileBundleQA {
     try write("ignored.py", Data("ignored".utf8))
     let paths = try ModelBundles.importedFiles(source)
     try check(paths.count == 4, "Sidecar or shard was lost, or executable code was included")
+    try write("vae.safetensors", weights)
+    try ModelBundles.validate(["vae.safetensors"]) { source.appendingPathComponent($0) }
+    try write("uma-setup.json", JSONSerialization.data(withJSONObject: ["schema_version": 1, "components": [["files": ["vae.safetensors"], "optional": false]]]))
+    try ModelBundles.validate(["vae.safetensors", "uma-setup.json"]) { source.appendingPathComponent($0) }
+    try write("uma-setup.json", JSONSerialization.data(withJSONObject: ["schema_version": 1, "components": [["files": ["missing.safetensors"], "optional": false]]]))
+    try rejects { try ModelBundles.validate(["vae.safetensors", "uma-setup.json"]) { source.appendingPathComponent($0) } }
+    try fm.removeItem(at: source.appendingPathComponent("vae.safetensors"))
+    try fm.removeItem(at: source.appendingPathComponent("uma-setup.json"))
     try ModelBundles.validate(paths) { source.appendingPathComponent($0) }
     try rejects {
       try ModelBundles.validate(paths.filter { $0 != names[1] }) {

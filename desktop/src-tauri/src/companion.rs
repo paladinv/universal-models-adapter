@@ -274,10 +274,13 @@ fn dispatch(
                     let models = c
                         .models
                         .iter()
-                        .map(|m| json!({"id":m.id,"name":m.name,"format":m.format,"bytes":m.bytes}))
+                        .map(|m| json!({"id":m.id,"name":m.name,"format":m.format,"bytes":m.bytes,"media":m.media}))
                         .collect::<Vec<_>>();
                     let jobs=c.jobs.iter().map(|j|json!({"id":j.id,"state":j.state,"model":{"id":j.model.id,"name":j.model.name,"format":j.model.format,"bytes":j.model.bytes}})).collect::<Vec<_>>();
-                    (200, json!({"models":models,"jobs":jobs}))
+                    (
+                        200,
+                        json!({"models":models,"jobs":jobs,"media":crate::media::overview(library).ok()}),
+                    )
                 }
                 Err(_) => (409, json!({"error":"Library unavailable"})),
             }

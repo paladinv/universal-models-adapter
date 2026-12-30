@@ -1,4 +1,5 @@
 import SwiftUI
+import CryptoKit
 
 @MainActor
 private final class HubForm: ObservableObject {
@@ -6,6 +7,7 @@ private final class HubForm: ObservableObject {
   @Published var revision = "main"
   @Published var token = ""
   @Published var variant = ""
+  @Published var mediaFiles = Set<String>()
   @Published var snapshot: HubSnapshot?
   @Published var client: HubClient?
   @Published var busy = false
@@ -67,6 +69,7 @@ struct HubDownloadView: View {
               if snapshot.siblings.contains(where: { $0.id.hasSuffix(".safetensors") }) {
                 Text("Complete SafeTensors / MLX bundle").tag("")
               }
+              Text("Choose media components").tag("media")
               ForEach(
                 snapshot.siblings.filter {
                   $0.id.hasSuffix(".gguf") && ModelBundles.safePath($0.id)
@@ -75,7 +78,16 @@ struct HubDownloadView: View {
                 Text($0.id).tag($0.id)
               }
             }
-            let selection = Result { try ModelBundles.selection(snapshot, variant: form.variant) }
+            if form.variant == "media" {
+              Text("Select one precision and all required components, configuration, tokenizer files, and indexes.").font(.caption)
+              ForEach(snapshot.siblings.filter { ModelBundles.safePath($0.id) && ModelBundles.eligible($0.id) }) { file in
+                Toggle(file.id, isOn: Binding(get: { form.mediaFiles.contains(file.id) }, set: { selected in
+                  if selected { form.mediaFiles.insert(file.id) } else { form.mediaFiles.remove(file.id) }
+                }))
+              }
+            }
+            let variant = form.variant == "media" ? "media:" + String(data: (try? JSONSerialization.data(withJSONObject: form.mediaFiles.sorted())) ?? Data("[]".utf8), encoding: .utf8)! : form.variant
+            let selection = Result { try ModelBundles.selection(snapshot, variant: variant) }
             switch selection {
             case .success(let files):
               let bytes = files.compactMap(\.bytes).reduce(0, +)
@@ -83,8 +95,7 @@ struct HubDownloadView: View {
                 "\(files.count) files · \(ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file))\(files.contains { $0.bytes == nil } ? " known" : "")"
               )
               Button("Download into library") {
-                let variant = (form.variant as NSString).lastPathComponent
-                let key = variant.isEmpty ? "checkpoint" : String(variant.prefix(100))
+                let key = variant.hasPrefix("media:") ? "media-" + SHA256.hash(data: Data(variant.utf8)).prefix(8).map { String(format: "%02x", $0) }.joined() : variant.isEmpty ? "checkpoint" : String((variant as NSString).lastPathComponent.prefix(100))
                 let name =
                   client.repo.replacingOccurrences(of: "/", with: "--")
                   + "-" + snapshot.sha.prefix(12) + "-" + key
