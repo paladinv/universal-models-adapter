@@ -1,10 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::path::PathBuf;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+};
 use tauri::State;
 use uma_core::guided::{DuplicateScan, ModelCopy, ScanFolder};
 use uma_core::{Bundle, Catalog, Engine, Format, Migration, Scan};
 struct Jobs(Mutex<()>);
+struct BenchmarkTask(Mutex<Option<Arc<AtomicBool>>>);
+struct OptimizationTask(Mutex<Option<Arc<AtomicBool>>>);
+struct PlaygroundTask(Mutex<Option<Arc<AtomicBool>>>, AtomicBool);
 struct Remote(Mutex<Option<uma_core::companion::Companion>>);
 fn error(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -18,6 +27,49 @@ async fn scan_models(path: PathBuf) -> Result<Scan, String> {
 #[tauri::command]
 fn detect_engines() -> Vec<Engine> {
     uma_core::engines()
+}
+#[tauri::command]
+async fn optimization_command(
+    library: PathBuf,
+    request: uma_core::optimization::Request,
+    task: State<'_, OptimizationTask>,
+) -> Result<serde_json::Value, String> {
+    let executing = matches!(&request, uma_core::optimization::Request::Execute { .. });
+    let cancel = Arc::new(AtomicBool::new(false));
+    if executing {
+        let mut active = task.0.lock().map_err(error)?;
+        if active.is_some() {
+            return Err("An optimization plan is already running".into());
+        }
+        *active = Some(cancel.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uma_core::optimization::dispatch(&library, request, &cancel).map_err(error)
+    })
+    .await;
+    if executing {
+        *task.0.lock().map_err(error)? = None;
+    }
+    result.map_err(error)?
+}
+#[tauri::command]
+fn optimization_stop(task: State<'_, OptimizationTask>) -> Result<bool, String> {
+    if let Some(cancel) = task.0.lock().map_err(error)?.as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
+}
+#[tauri::command]
+async fn unsloth_command(
+    library: PathBuf,
+    request: uma_core::unsloth::Request,
+) -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::unsloth::dispatch(&library, request).map_err(error)
+    })
+    .await
+    .map_err(error)?
 }
 #[tauri::command]
 fn model_compatibility(format: Format) -> BTreeMap<String, String> {
@@ -216,6 +268,95 @@ async fn repair_reference(
     .map_err(error)?
 }
 #[tauri::command]
+fn benchmark_runtime_paths() -> uma_core::benchmark::RuntimePaths {
+    uma_core::benchmark::runtime_paths()
+}
+
+#[tauri::command]
+async fn benchmark_history(
+    library: PathBuf,
+) -> Result<Vec<uma_core::benchmark::Benchmark>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::benchmark::history(&library).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+
+#[tauri::command]
+async fn run_benchmark(
+    library: PathBuf,
+    request: uma_core::benchmark::BenchmarkRequest,
+    task: State<'_, BenchmarkTask>,
+) -> Result<uma_core::benchmark::Benchmark, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = task.0.lock().map_err(error)?;
+        if active.is_some() {
+            return Err("A benchmark is already running".into());
+        }
+        *active = Some(cancel.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uma_core::benchmark::run(&library, &request, &cancel).map_err(error)
+    })
+    .await;
+    *task.0.lock().map_err(error)? = None;
+    result.map_err(error)?
+}
+
+#[tauri::command]
+fn cancel_benchmark(task: State<'_, BenchmarkTask>) -> Result<bool, String> {
+    if let Some(cancel) = task.0.lock().map_err(error)?.as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn playground_runtime_paths(completion: Option<PathBuf>) -> uma_core::playground::RuntimePaths {
+    uma_core::playground::runtime_paths(completion.as_deref())
+}
+
+#[tauri::command]
+async fn playground_generate(
+    library: Option<PathBuf>,
+    request: uma_core::playground::Request,
+    on_event: tauri::ipc::Channel<uma_core::playground::Event>,
+    task: State<'_, PlaygroundTask>,
+) -> Result<uma_core::playground::Outcome, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = task.0.lock().map_err(error)?;
+        if active.is_some() {
+            return Err("A playground response is already generating".into());
+        }
+        *active = Some(cancel.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        uma_core::playground::run(library.as_deref(), &request, &cancel, |event| {
+            on_event
+                .send(event)
+                .map_err(|error| error.to_string().into())
+        })
+        .map_err(error)
+    })
+    .await;
+    *task.0.lock().map_err(error)? = None;
+    result.map_err(error)?
+}
+
+#[tauri::command]
+fn playground_stop(task: State<'_, PlaygroundTask>) -> Result<bool, String> {
+    if let Some(cancel) = task.0.lock().map_err(error)?.as_ref() {
+        cancel.store(true, Ordering::Relaxed);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 async fn hf_list(
     repo: String,
     revision: String,
@@ -226,6 +367,44 @@ async fn hf_list(
     })
     .await
     .map_err(error)?
+}
+#[tauri::command]
+async fn hf_search(
+    query: String,
+    format: uma_core::download::discovery::SearchFormat,
+    cursor: Option<uma_core::download::discovery::SearchCursor>,
+) -> Result<uma_core::download::discovery::DiscoveryPage, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::download::discovery::search(&query, format, cursor).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn hf_compare(
+    selections: Vec<uma_core::download::discovery::ComparisonSelection>,
+) -> Result<uma_core::download::discovery::Comparison, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::download::discovery::compare(&selections).map_err(error)
+    })
+    .await
+    .map_err(error)?
+}
+#[tauri::command]
+async fn detect_hardware() -> Result<uma_core::hardware::Hardware, String> {
+    tauri::async_runtime::spawn_blocking(uma_core::hardware::detect)
+        .await
+        .map_err(error)
+}
+#[tauri::command]
+async fn model_memory_preview(
+    files: Vec<uma_core::download::RemoteFile>,
+) -> Result<uma_core::hardware::MemoryPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        uma_core::hardware::estimate(uma_core::hardware::detect(), &files)
+    })
+    .await
+    .map_err(error)
 }
 #[tauri::command]
 async fn hf_download(
@@ -271,11 +450,17 @@ fn hf_selection(
 fn main() {
     tauri::Builder::default()
         .manage(Jobs(Mutex::new(())))
+        .manage(BenchmarkTask(Mutex::new(None)))
+        .manage(OptimizationTask(Mutex::new(None)))
+        .manage(PlaygroundTask(Mutex::new(None), AtomicBool::new(false)))
         .manage(Remote(Mutex::new(None)))
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             scan_models,
             detect_engines,
+            optimization_command,
+            optimization_stop,
+            unsloth_command,
             model_compatibility,
             library_catalog,
             scan_duplicates,
@@ -290,12 +475,61 @@ fn main() {
             attachment_action,
             check_health,
             repair_reference,
+            benchmark_runtime_paths,
+            benchmark_history,
+            run_benchmark,
+            cancel_benchmark,
+            playground_runtime_paths,
+            playground_generate,
+            playground_stop,
             hf_list,
+            hf_search,
+            hf_compare,
+            detect_hardware,
+            model_memory_preview,
             hf_download,
             hf_download_jobs,
             hf_retry_download,
             hf_selection
         ])
-        .run(tauri::generate_context!())
-        .expect("Unable to start desktop application");
+        .build(tauri::generate_context!())
+        .expect("Unable to start desktop application")
+        .run(|app, event| {
+            use tauri::Manager;
+            if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
+                let task = app.state::<PlaygroundTask>();
+                let active = task.0.lock().ok().and_then(|active| active.clone());
+                let optimization = app
+                    .state::<OptimizationTask>()
+                    .0
+                    .lock()
+                    .ok()
+                    .and_then(|active| active.clone());
+                if active.is_some() || optimization.is_some() {
+                    api.prevent_exit();
+                    for cancel in active.into_iter().chain(optimization) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    if !task.1.swap(true, Ordering::Relaxed) {
+                        let app = app.clone();
+                        std::thread::spawn(move || {
+                            while app
+                                .state::<PlaygroundTask>()
+                                .0
+                                .lock()
+                                .is_ok_and(|active| active.is_some())
+                                || app
+                                    .state::<OptimizationTask>()
+                                    .0
+                                    .lock()
+                                    .is_ok_and(|active| active.is_some())
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(50));
+                            }
+                            app.exit(code.unwrap_or(0));
+                        });
+                    }
+                }
+            }
+        });
 }

@@ -5,11 +5,51 @@ const invoke = (command, args = {}) =>
   Promise.reject(new Error("Open the packaged desktop app to access files."));
 const state = {
   page: "overview",
+  unsloth: null,
+  unslothArtifacts: [],
+  unslothInspectRoot: "",
   library: localStorage.getItem("uma.library") || "",
   scan: [],
   warnings: [],
   duplicates: null,
   scanApp: "",
+  hardware: null,
+  discovery: {
+    query: "",
+    format: "all",
+    comfortableOnly: false,
+    models: null,
+    next: null,
+    warnings: [],
+    error: "",
+    loading: false,
+  },
+  compareSelection: [],
+  comparison: null,
+  playground: {
+    modelKey: "",
+    mode: "gpu",
+    tokens: 256,
+    paths: null,
+    conversations: new Map(),
+    draft: "",
+    running: false,
+    stopping: false,
+    phase: "",
+    error: "",
+    active: null,
+  },
+  benchmark: {
+    modelKey: "",
+    mode: "gpu",
+    tokens: 128,
+    paths: null,
+    running: false,
+    cancelling: false,
+    result: null,
+    history: [],
+    error: "",
+  },
   downloads: null,
   downloading: false,
 
@@ -40,13 +80,37 @@ const badge = (text, cls = "") =>
 const titles = {
   overview: ["Overview", "View your library, storage, and migration activity."],
   library: ["Models", "Discover, inspect and consolidate your AI models."],
+  optimization: [
+    "Optimize existing models",
+    "Scan your apps, review a suggested plan, and centralize compatible models.",
+  ],
   duplicates: [
     "Duplicate models",
     "Compare byte-identical copies and preview how much space you can recover.",
   ],
+  discover: [
+    "Discover models",
+    "Browse Hugging Face and find model variants that fit your device.",
+  ],
+  comparison: [
+    "Compare models",
+    "Compare selected variants, memory estimates and compatible AI applications.",
+  ],
   activity: [
     "Downloads & Activity",
     "Track model downloads and pick up interrupted transfers.",
+  ],
+  playground: [
+    "Local model playground",
+    "Test prompts and chat with installed models on your device.",
+  ],
+  benchmarks: [
+    "Inference benchmarks",
+    "Measure local model loading, generation speed, and peak memory usage.",
+  ],
+  unsloth: [
+    "Unsloth checkpoints",
+    "Preserve training saves, adapters, and exports independently of active runs.",
   ],
   engines: [
     "AI applications",
@@ -86,6 +150,13 @@ async function refresh() {
     state.catalog = await invoke("library_catalog", { library: state.library });
   state.engines = await invoke("detect_engines");
   state.companion = await invoke("companion_status");
+  if (state.unslothLibrary !== state.library) {
+    state.unsloth = null;
+    state.unslothArtifacts = [];
+    state.unslothInspectRoot = "";
+    state.unslothLibrary = state.library;
+  }
+  scheduleUnslothPolling();
 }
 async function pick(title) {
   return invoke("plugin:dialog|open", {
@@ -97,15 +168,31 @@ async function chooseLibrary() {
     notice("Stop the desktop companion before changing libraries.", true);
     return;
   }
-  if (state.downloading) {
-    notice("Wait for the active download before changing libraries.", true);
+  if (
+    state.playground.running ||
+    state.benchmark.running ||
+    state.downloading ||
+    unslothPolling ||
+    optimizationState.running
+  ) {
+    notice(
+      "Wait for active local inference, downloads, or checkpoint capture before changing libraries.",
+      true,
+    );
     return;
   }
   const folder = await pick("Choose the central model library");
   if (!folder) return;
   if (state.library !== folder) {
+    optimizationState.plan = null;
+    optimizationState.plans = [];
+    optimizationState.dirty = false;
     state.duplicates = null;
     state.downloads = null;
+    state.benchmark.history = [];
+    state.benchmark.result = null;
+    state.benchmark.modelKey = "";
+    state.playground.modelKey = "";
   }
   state.library = folder;
   localStorage.setItem("uma.library", folder);
@@ -165,6 +252,7 @@ function overview() {
       : "Net file allocation from completed migrations";
   const recovery = net < 0 ? `+${size(-net)} used` : size(net);
   return `<article class="panel hero"><img src="logo.svg" alt=""><div><h2>${state.library ? "Find duplicate models" : "Choose a library folder"}</h2><p>${state.library ? "Scan your app folders, compare identical copies, and preview what you can recover." : "Choose a folder on the same volume as your models so your apps can share verified files."}</p>${state.library ? button("find-duplicates", "Find duplicate models", "primary") : button("choose-library", "Choose library", "primary")}</div></article>
+    <article class="panel"><div class="panel-header"><div><h2>Optimize existing models</h2><p>Scan LM Studio, Ollama, Unsloth, and Hugging Face caches. Review a plan to centralize, share, or convert models.</p></div>${button("optimize-existing", "Scan apps and plan", "primary")}</div></article>
     <div class="metrics"><article class="card"><div class="label">Disk space recovered</div><div class="metric mint">${complete.length && !measured.length ? "Unavailable" : recovery}</div><small>${coverage}</small></article><article class="card"><div class="label">Recovery backups</div><div class="metric">${size(state.catalog.backup_bytes)}</div><small>Allocated to retained originals</small></article><article class="card"><div class="label">Managed models</div><div class="metric">${state.catalog.models.length}</div><small>${size(stored)} logical bundle size</small></article></div>
     <article class="panel"><div class="panel-header"><h2>Migrations awaiting action</h2>${button("view-jobs", "View history")}</div>${
       pending.length
@@ -187,7 +275,13 @@ function netSavings(job) {
 }
 
 async function chooseScanFolders() {
-  const detected = state.engines.filter((engine) => engine.detected);
+  const detected = state.engines
+    .filter((engine) => engine.detected)
+    .flatMap((engine) =>
+      (engine.scan_roots?.length ? engine.scan_roots : [engine.root]).map(
+        (root) => ({ ...engine, root }),
+      ),
+    );
   modal(
     `<h2>Choose folders to scan</h2><p>Select the apps that use these folders. Add a folder for any app that opens models directly.</p><div class="fields" id="scan-folders">${detected
       .map(
@@ -432,7 +526,7 @@ function showIntegrityResults(health, message = "", error = false) {
 }
 
 function engines() {
-  return `<div class="grid">${state.engines.map((e) => `<article class="engine"><div class="icon">${esc(e.name.slice(0, 2).toUpperCase())}</div><div class="grow"><h3>${esc(e.name)}</h3>${badge(e.detected ? "Model folder found" : "Manual setup", e.detected ? "" : "muted")}<p>${esc(e.note)}</p><p class="path">${esc(e.root || "Use a direct model path")}</p>${e.detected ? `<div class="actions"><button class="secondary" data-engine="${esc(e.id)}">Scan folder</button></div>` : ""}</div></article>`).join("")}</div><div class="panel spaced-panel"><h2>Verification</h2><p>Candidate support depends on engine version, model architecture, and hardware. After migration, load the model in the application and run a prompt before releasing recoverable copies.</p></div>`;
+  return `<div class="grid">${state.engines.map((e) => `<article class="engine"><div class="icon">${esc(e.name.slice(0, 2).toUpperCase())}</div><div class="grow"><h3>${esc(e.name)}</h3>${badge(e.detected ? "Model folder found" : "Manual setup", e.detected ? "" : "muted")}<p>${esc(e.note)}</p><p class="path">${esc(e.root || "Use a direct model path")}</p>${e.detected ? `<div class="actions"><button class="secondary" data-engine="${esc(e.id)}">Scan model folder</button></div>` : ""}${e.id === "unsloth" ? `<div class="actions"><button class="secondary" data-unsloth-guide>Folder setup</button><button class="secondary" data-unsloth-open>Checkpoints and adapters</button></div>` : ""}</div></article>`).join("")}</div><div class="panel spaced-panel"><h2>Verification</h2><p>Candidate support depends on engine version, model architecture, and hardware. After migration, load the model in the application and run a prompt before releasing recoverable copies.</p></div>`;
 }
 function jobControls(job) {
   const verification = job.verification || [];
@@ -494,9 +588,81 @@ function jobs() {
         )
   }</article>`;
 }
+const memorySize = (bytes) =>
+  bytes == null
+    ? "Unknown"
+    : bytes < 1024 ** 3
+      ? `${Math.round(bytes / 1024 ** 2)} MiB`
+      : `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
+
+function gpuMemory(gpu) {
+  if (gpu.unified)
+    return `${memorySize(gpu.shared_memory_bytes)} shared unified memory`;
+  const dedicated = `${memorySize(gpu.dedicated_vram_bytes)} dedicated VRAM`;
+  return gpu.shared_memory_bytes == null
+    ? dedicated
+    : `${dedicated} · ${memorySize(gpu.shared_memory_bytes)} shared system memory`;
+}
+
+function hardwarePanel() {
+  const hardware = state.hardware;
+  return `<article class="panel"><div class="panel-header"><h2>Device memory</h2>${button("check-hardware", hardware ? "Refresh hardware" : "Check hardware")}</div>
+    ${
+      hardware
+        ? `<div class="row"><div class="grow"><strong>System RAM</strong></div><strong>${memorySize(hardware.ram_bytes)}</strong></div>
+    ${hardware.gpus.map((gpu) => `<div class="row"><div class="grow"><strong>${esc(gpu.name)}</strong><small>${esc(gpuMemory(gpu))}</small></div></div>`).join("") || "<p>Graphics memory information is unavailable.</p>"}`
+        : "<p>Check your RAM and graphics memory for local model inference.</p>"
+    }</article>`;
+}
+
+const fitLabels = {
+  comfortable: "Comfortable memory fit",
+  tight: "Tight memory fit",
+  unlikely: "Unlikely to fit",
+  unknown: "Fit uncertain",
+};
+
+function fitRow(name, memory, fit) {
+  return `<div class="row memory-row"><div class="grow"><strong>${esc(name)}</strong><small>${esc(memory)}${fit.budget_bytes == null ? "" : ` · ${memorySize(fit.budget_bytes)} estimated usable`}</small></div>${badge(fitLabels[fit.status] || "Fit uncertain", fit.status === "comfortable" ? "" : "warn")}</div>`;
+}
+
+function memoryConclusion(preview) {
+  if (preview.gpus.some((gpu) => gpu.status === "comfortable")) {
+    return "The selected model has a comfortable GPU memory estimate.";
+  }
+  if (preview.cpu.status === "comfortable") {
+    return "The selected model fits comfortably in system RAM. CPU inference may be slower.";
+  }
+  if ([preview.cpu, ...preview.gpus].some((fit) => fit.status === "tight")) {
+    return "This is a tight fit. A smaller variant or shorter context may help.";
+  }
+  if ([preview.cpu, ...preview.gpus].some((fit) => fit.status === "unknown")) {
+    return "The available information is insufficient to establish a comfortable fit.";
+  }
+  return "The model likely exceeds the usable memory estimates. Consider a smaller variant.";
+}
+
+function memoryAssessment(preview) {
+  if (!preview)
+    return '<section class="memory-assessment"><h3>Hardware compatibility</h3><p>Hardware detection is unavailable. Memory fit could not be estimated.</p></section>';
+  const hardware = preview.hardware;
+  return `<section class="memory-assessment"><h3>Hardware compatibility</h3>
+    <p class="memory-conclusion">${esc(memoryConclusion(preview))}</p>
+    ${
+      preview.complete_weight_sizes
+        ? `<p>Model weights <strong>${memorySize(preview.known_weight_bytes)}</strong></p><p>Estimated working memory <strong>${memorySize(preview.minimum_bytes)}–${memorySize(preview.comfortable_bytes)}</strong></p>`
+        : `<p>Some weight sizes are unavailable. Memory fit is uncertain${preview.known_weight_bytes ? ` (at least ${memorySize(preview.known_weight_bytes)} of weights)` : ""}.</p>`
+    }
+    ${fitRow("CPU / system RAM", memorySize(hardware.ram_bytes), preview.cpu)}
+    ${hardware.gpus.map((gpu, index) => fitRow(gpu.name, gpuMemory(gpu), preview.gpus[index])).join("")}
+    ${hardware.gpus.length ? "" : "<p>Graphics memory information is unavailable.</p>"}
+    <small>Estimates assume one short text context and weights loaded at their downloaded precision. The usable budgets leave room for the system and GPU. Larger contexts, runtime conversions, or other running apps may need more memory. Actual speed and engine support vary.</small>
+    </section>`;
+}
+
 function settings() {
   const c = state.companion;
-  return `<article class="panel"><h2>Storage</h2><div class="setting"><div><h3>Central library folder</h3><p>${esc(state.library || "No folder selected")}</p></div>${button("choose-library", "Choose folder")}</div><div class="setting"><div><h3>Migration safety</h3><p>Backups remain until you confirm the model generated successfully in its original application.</p></div>${badge("Enabled")}</div></article><article class="panel"><h2>Desktop companion</h2><p>Pair your mobile device over a private LAN or VPN. HTTPS requires a trusted certificate with a hostname or IP address matching the desktop.</p>${c ? `<div class="fields"><h3>Endpoint: https://${esc(c.address)}</h3><p>Pairing code: <strong>${esc(c.pairing_code || "Used or expired")}</strong></p><p>${c.device_count} paired devices. Pairing codes expire after five minutes.</p><div class="actions">${button("new-pair", "New pairing code")}${button("revoke-device", "Revoke devices")}${button("stop-server", "Stop endpoint", "danger")}${button("remote-refresh", "Refresh")}</div>${c.requests.map((r) => `<div class="row"><div class="grow"><strong>Remote request: ${esc(r.action)}</strong><small>Job ${esc(r.job)}</small></div><div class="actions"><button class="primary" data-request="${esc(r.id)}" data-approve="true">Review</button><button class="secondary" data-request="${esc(r.id)}" data-approve="false">Reject</button></div></div>`).join("")}</div>` : `<div class="fields"><label>Private listen address<input id="bind-address" placeholder="192.168.1.20:8443"></label>${button("start-server", "Select certificate and start", "primary")}</div>`}</article>`;
+  return `<article class="panel"><h2>Storage</h2><div class="setting"><div><h3>Central library folder</h3><p>${esc(state.library || "No folder selected")}</p></div>${button("choose-library", "Choose folder")}</div><div class="setting"><div><h3>Migration safety</h3><p>Backups remain until you confirm the model generated successfully in its original application.</p></div>${badge("Enabled")}</div></article>${hardwarePanel()}<article class="panel"><h2>Desktop companion</h2><p>Pair your mobile device over a private LAN or VPN. HTTPS requires a trusted certificate with a hostname or IP address matching the desktop.</p>${c ? `<div class="fields"><h3>Endpoint: https://${esc(c.address)}</h3><p>Pairing code: <strong>${esc(c.pairing_code || "Used or expired")}</strong></p><p>${c.device_count} paired devices. Pairing codes expire after five minutes.</p><div class="actions">${button("new-pair", "New pairing code")}${button("revoke-device", "Revoke devices")}${button("stop-server", "Stop endpoint", "danger")}${button("remote-refresh", "Refresh")}</div>${c.requests.map((r) => `<div class="row"><div class="grow"><strong>Remote request: ${esc(r.action)}</strong><small>Job ${esc(r.job)}</small></div><div class="actions"><button class="primary" data-request="${esc(r.id)}" data-approve="true">Review</button><button class="secondary" data-request="${esc(r.id)}" data-approve="false">Reject</button></div></div>`).join("")}</div>` : `<div class="fields"><label>Private listen address<input id="bind-address" placeholder="192.168.1.20:8443"></label>${button("start-server", "Select certificate and start", "primary")}</div>`}</article>`;
 }
 async function controlCompanion(action) {
   await invoke("companion_control", { action });
@@ -561,7 +727,7 @@ function wireCompanion() {
     };
   });
 }
-async function downloadDialog() {
+async function downloadDialog(prefill = {}) {
   if (state.downloading || hasActiveDownload()) {
     navigate("activity");
     return;
@@ -571,7 +737,7 @@ async function downloadDialog() {
     if (!state.library) return;
   }
   modal(
-    `<h2>Download from Hugging Face</h2><div class="fields"><label>Repository<input id="hf-repo" placeholder="owner/model"></label><label>Revision<input id="hf-revision" value="main"></label><label>Access token (only for gated repositories)<input id="hf-token" type="password" autocomplete="off"></label></div><p>We resolve the revision to an immutable commit and show the files before downloading.</p>`,
+    `<h2>Download from Hugging Face</h2><div class="fields"><label>Repository<input id="hf-repo" placeholder="owner/model" value="${esc(prefill.repo || "")}"></label><label>Revision<input id="hf-revision" value="${esc(prefill.revision || "main")}"></label><label>Access token (only for gated repositories)<input id="hf-token" type="password" autocomplete="off"></label></div><p>We resolve the revision to an immutable commit and show the files before downloading.</p>`,
     "Inspect repository",
     async () => {
       const repo = $("#hf-repo").value.trim();
@@ -580,34 +746,65 @@ async function downloadDialog() {
       $("#hf-token").value = "";
       notice("Retrieving repository metadata…");
       const info = await invoke("hf_list", { repo, revision, token });
-      const options = info.files.filter((f) => f.name.endsWith(".gguf"));
-      modal(
-        `<h2>Select model files</h2><p>${esc(info.repo)} · License: ${esc(info.license)}</p><p class="path">Revision ${esc(info.revision)}</p><div class="fields"><label>Model variant<select id="hf-file"><option value="">Complete SafeTensors / MLX checkpoint</option>${options.map((f) => `<option value="${esc(f.name)}">${esc(f.name)} · ${f.bytes == null ? "Size unavailable" : size(f.bytes)}</option>`).join("")}</select></label></div>`,
-        "Preview download",
-        async () => {
-          const filename = $("#hf-file").value;
-          const files = await invoke("hf_selection", {
-            repository: info,
-            filename,
-          });
-          const total = files.reduce((n, f) => n + (f.bytes || 0), 0);
-          const uncertain = files.some((f) => f.bytes == null);
-          modal(
-            `<h2>Confirm download</h2><p>${esc(info.repo)} · ${files.length} files · ${uncertain ? "At least " : ""}${size(total)}</p><p>License: ${esc(info.license)}. Review the repository license and available disk space before proceeding.</p><div class="stack detail">${files.map((f) => `<div>${esc(f.name)} · ${f.bytes == null ? "Unknown size" : size(f.bytes)}</div>`).join("")}</div>`,
-            "Download verified files",
-            () =>
-              startDownload("hf_download", {
-                repo,
-                revision: info.revision,
-                filename,
-                token,
-              }),
-          );
-        },
+      selectDownloadVariant(
+        info,
+        token,
+        repo === prefill.repo ? prefill.filename : undefined,
       );
     },
   );
 }
+
+function selectDownloadVariant(info, token, preferred) {
+  const options = info.files.filter((file) => file.name.endsWith(".gguf"));
+  modal(
+    `<h2>Select model files</h2><p>${esc(info.repo)} · License: ${esc(info.license)}</p><p class="path">Revision ${esc(info.revision)}</p><div class="fields"><label>Model variant<select id="hf-file"><option value="">Complete SafeTensors / MLX checkpoint</option>${options.map((file) => `<option value="${esc(file.name)}">${esc(file.name)} · ${file.bytes == null ? "Size unavailable" : size(file.bytes)}</option>`).join("")}</select></label></div>`,
+    "Preview download",
+    async () => {
+      const filename = $("#hf-file").value;
+      const files = await invoke("hf_selection", {
+        repository: info,
+        filename,
+      });
+      const total = files.reduce((bytes, file) => bytes + (file.bytes || 0), 0);
+      const uncertain = files.some((file) => file.bytes == null);
+      notice("Checking device memory and model requirements…");
+      let preview;
+      try {
+        preview = await invoke("model_memory_preview", { files });
+        state.hardware = preview.hardware;
+      } catch {
+        // The download remains available when hardware information cannot be read.
+      } finally {
+        notice("");
+      }
+      modal(
+        `<h2>Confirm download</h2><p>${esc(info.repo)} · ${files.length} files · ${uncertain ? "At least " : ""}${size(total)}</p><p>License: ${esc(info.license)}. Review the repository license and available disk space before proceeding.</p>
+        ${memoryAssessment(preview)}<div class="actions">${button("another-variant", "Choose another variant")}</div>
+        <div class="stack detail spaced-stack">${files.map((file) => `<div>${esc(file.name)} · ${file.bytes == null ? "Unknown size" : size(file.bytes)}</div>`).join("")}</div>`,
+        "Download verified files",
+        () =>
+          startDownload("hf_download", {
+            repo: info.repo,
+            revision: info.revision,
+            filename,
+            token,
+          }),
+      );
+      $("#another-variant").onclick = () => {
+        $("#dialog").close();
+        selectDownloadVariant(info, token, filename);
+      };
+    },
+  );
+  if (
+    preferred !== undefined &&
+    [...$("#hf-file").options].some((option) => option.value === preferred)
+  ) {
+    $("#hf-file").value = preferred;
+  }
+}
+
 const downloadPhases = {
   preparing: "Checking repository",
   downloading: "Downloading",
@@ -757,15 +954,600 @@ function retryDownload(job) {
   );
 }
 
+const discoveryFitLabels = [
+  "Comfortable GPU fit",
+  "Comfortable CPU fit",
+  "Tight memory fit",
+  "Fit uncertain",
+  "Unlikely to fit",
+];
+
+function discoveryDevice(hardware = state.hardware) {
+  if (!hardware) return "";
+  return `<div class="discovery-device"><strong>Your device</strong><span>${memorySize(hardware.ram_bytes)} RAM</span>${hardware.gpus.map((gpu) => `<span>${esc(gpu.name)} · ${esc(gpuMemory(gpu))}</span>`).join("")}</div>`;
+}
+
+const comparisonLimit = 4;
+
+function comparisonSelection() {
+  const selected = state.compareSelection;
+  return `<div class="comparison-selection">
+    <div class="panel-header"><div><strong>Compare models</strong><small> · ${selected.length} of ${comparisonLimit} selected</small></div><button id="compare-models" class="primary" ${selected.length < 2 ? "disabled" : ""}>Compare selected</button></div>
+    ${selected.length ? `<div class="comparison-chips">${selected.map((model) => `<button class="secondary" data-remove-comparison="${esc(model.repo)}" aria-label="Remove ${esc(model.repo)} from comparison">${esc(model.repo)} <span aria-hidden="true">×</span></button>`).join("")}</div>` : "<p>Select at least two models from the results. Selections stay available across searches.</p>"}
+    </div>`;
+}
+
+function discover() {
+  const discovery = state.discovery;
+  const models = (discovery.models || []).filter(
+    (model) => !discovery.comfortableOnly || model.rank < 2,
+  );
+  const loaded = discovery.models?.length || 0;
+  return `<article class="panel discovery-search">
+    <form id="discovery-form" class="discovery-form">
+      <label class="grow">Search Hugging Face<input id="discovery-query" type="search" value="${esc(discovery.query)}" placeholder="Model, family, or author" maxlength="256" ${discovery.loading ? "disabled" : ""}></label>
+      <label>Format<select id="discovery-format" aria-label="Model format" ${discovery.loading ? "disabled" : ""}>
+        ${[
+          ["all", "All supported formats"],
+          ["gguf", "GGUF"],
+          ["safetensors", "SafeTensors / MLX"],
+        ]
+          .map(
+            ([value, label]) =>
+              `<option value="${value}" ${discovery.format === value ? "selected" : ""}>${label}</option>`,
+          )
+          .join("")}
+      </select></label><button type="submit" class="primary" ${discovery.loading ? "disabled" : ""}>Search</button>
+    </form>
+    ${discoveryDevice()}
+    <label class="discovery-check"><input id="discovery-fit-only" type="checkbox" ${discovery.comfortableOnly ? "checked" : ""}> Comfortable fits only</label>
+    ${comparisonSelection()}
+    </article>
+    <article class="panel">
+      <div class="panel-header"><h2>${discovery.query ? "Search results" : "Popular models"}</h2><small>${loaded ? `${models.length} of ${loaded} loaded · Ranked by memory fit` : ""}</small></div>
+      <p>Ranking compares published weight sizes with your device's memory budget. Each result highlights the best-fit selectable variant. Estimates assume short-context inference; engine and architecture support vary.</p>
+      ${discovery.error ? `<div class="warning">${esc(discovery.error)}</div>` : ""}
+      ${discovery.warnings.map((warning) => `<div class="warning">${esc(warning)}</div>`).join("")}
+      ${models.length ? models.map(discoveryModelRow).join("") : discovery.loading ? '<p role="status">Finding models and checking weight sizes…</p>' : discovery.error ? "" : empty("No models to display", discovery.comfortableOnly ? "Try loading more results or show all memory fits." : "Try another search or model format.")}
+      ${discovery.loading && models.length ? '<p role="status">Checking more models…</p>' : ""}
+      ${discovery.next ? `<div class="discovery-more"><button id="discovery-more" class="secondary" ${discovery.loading ? "disabled" : ""}>Load more models</button></div>` : ""}
+    </article>`;
+}
+
+function discoveryModelRow(model) {
+  const variant = model.variant;
+  const selected = state.compareSelection.some(
+    (entry) => entry.repo === model.repo,
+  );
+  return `<section class="discovery-model">
+    <div class="panel-header"><div class="grow"><h3>${esc(model.repo)}</h3><small>${model.pipeline ? `${esc(model.pipeline.replaceAll("-", " "))} · ` : ""}${model.downloads.toLocaleString()} downloads${model.license ? ` · ${esc(model.license)}` : ""}</small></div>
+    ${badge(discoveryFitLabels[model.rank] || "Fit uncertain", model.rank < 2 ? "" : "warn")}</div>
+    ${variant ? `<div class="discovery-variant"><div class="grow"><small>Recommended variant${model.variant_count > 1 ? ` · ${model.variant_count} selectable` : ""}</small><strong>${esc(variant.filename || "Complete SafeTensors / MLX checkpoint")}</strong><small>Weights ${memorySize(variant.weight_bytes)} · Estimated working memory ${memorySize(variant.comfortable_bytes)}</small></div></div>` : `<p>${esc(model.issue || "Weight size information is unavailable.")}</p>`}
+    <div class="actions">${model.gated ? badge("Gated repository", "muted") : ""}<button class="secondary" data-discover-repo="${esc(model.repo)}">Inspect model</button><label class="compare-check"><input type="checkbox" data-compare-repo="${esc(model.repo)}" aria-label="Compare ${esc(model.repo)}" ${selected ? "checked" : ""} ${!selected && state.compareSelection.length >= comparisonLimit ? "disabled" : ""}>Compare</label></div>
+  </section>`;
+}
+
+async function loadDiscovery(more = false) {
+  const discovery = state.discovery;
+  if (discovery.loading) return;
+  const cursor = more ? discovery.next : null;
+  if (more && !cursor) return;
+  if (!more) {
+    discovery.models = [];
+    discovery.next = null;
+    discovery.warnings = [];
+  }
+  discovery.loading = true;
+  discovery.error = "";
+  if (state.page === "discover") render();
+  try {
+    const page = await invoke("hf_search", {
+      query: discovery.query,
+      format: discovery.format,
+      cursor,
+    });
+    state.hardware = page.hardware;
+    const combined = new Map(
+      discovery.models.map((model) => [model.repo, model]),
+    );
+    for (const model of page.models) combined.set(model.repo, model);
+    discovery.models = [...combined.values()].sort(
+      (a, b) =>
+        a.rank - b.rank ||
+        b.downloads - a.downloads ||
+        a.repo.localeCompare(b.repo),
+    );
+    discovery.next = page.next;
+    discovery.warnings = [
+      ...new Set([...discovery.warnings, ...page.warnings]),
+    ];
+  } catch (error) {
+    discovery.error = String(error);
+  } finally {
+    discovery.loading = false;
+    if (state.page === "discover") render();
+  }
+}
+
+function setComparisonSelection(repo, selected) {
+  if (!selected) {
+    state.compareSelection = state.compareSelection.filter(
+      (entry) => entry.repo !== repo,
+    );
+  } else if (state.compareSelection.length < comparisonLimit) {
+    const model = state.discovery.models.find((entry) => entry.repo === repo);
+    if (model && !state.compareSelection.some((entry) => entry.repo === repo)) {
+      state.compareSelection.push({
+        repo: model.repo,
+        revision: model.revision,
+        filename: model.variant?.filename ?? null,
+      });
+    }
+  }
+  render();
+  [...document.querySelectorAll("[data-compare-repo]")]
+    .find((control) => control.dataset.compareRepo === repo)
+    ?.focus();
+}
+
+async function openComparison() {
+  if (state.compareSelection.length < 2) return;
+  const selections = state.compareSelection.map((entry) => ({ ...entry }));
+  const request = { loading: true, data: null, error: "", choices: new Map() };
+  state.comparison = request;
+  navigate("comparison");
+  try {
+    const result = await invoke("hf_compare", { selections });
+    request.data = result;
+    for (const model of result.models) {
+      const selected =
+        model.variants.find(
+          (variant) => variant.filename === model.preferred,
+        ) || model.variants[0];
+      if (selected) request.choices.set(model.repo, selected.filename);
+    }
+    state.hardware = result.hardware;
+  } catch (error) {
+    request.error = String(error);
+  } finally {
+    request.loading = false;
+    if (state.comparison === request && state.page === "comparison") render();
+  }
+}
+
+function selectedComparisonVariant(model) {
+  return (
+    model.variants.find(
+      (variant) =>
+        variant.filename === state.comparison.choices.get(model.repo),
+    ) || model.variants[0]
+  );
+}
+
+function comparisonSize(variant) {
+  if (!variant) return "Unknown";
+  if (variant.download_bytes != null) return memorySize(variant.download_bytes);
+  return variant.known_download_bytes
+    ? `At least ${memorySize(variant.known_download_bytes)}`
+    : "Unknown";
+}
+
+function comparisonMemory(variant, fit) {
+  const bytes =
+    variant?.minimum_bytes == null || variant?.comfortable_bytes == null
+      ? "Unknown"
+      : `${memorySize(variant.minimum_bytes)}–${memorySize(variant.comfortable_bytes)}`;
+  return `<strong>${bytes}</strong><small>${fit?.budget_bytes == null ? "" : `${memorySize(fit.budget_bytes)} estimated usable`}</small>${badge(fitLabels[fit?.status] || "Fit uncertain", fit?.status === "comfortable" ? "" : "warn")}`;
+}
+
+const engineFitLabels = {
+  candidate: "Candidate support",
+  conditional: "Conditional",
+  conversion_required: "Conversion required",
+  unsupported: "Unsupported format",
+};
+
+function comparisonEngine(status) {
+  return badge(
+    engineFitLabels[status] || "Unknown",
+    status === "candidate" ? "" : status === "unsupported" ? "muted" : "warn",
+  );
+}
+
+function comparison() {
+  const request = state.comparison;
+  const back = `<div class="toolbar comparison-toolbar">${button("back-discovery", "Back to discovery")}</div>`;
+  if (request?.loading)
+    return `${back}<article class="panel"><p role="status">Checking selected repositories and model variants…</p></article>`;
+  if (!request?.data)
+    return `${back}<article class="panel"><p class="warning">${esc(request?.error || "Select models from discovery to compare.")}</p>${button("retry-comparison", "Retry comparison")}</article>`;
+  const { hardware, engines, models } = request.data;
+  const columns = models.map((model) => ({
+    model,
+    variant: selectedComparisonVariant(model),
+  }));
+  const row = (name, content) =>
+    `<tr><th scope="row">${esc(name)}</th>${columns.map((column, index) => `<td>${content(column, index)}</td>`).join("")}</tr>`;
+  const gpuRows = hardware.gpus.length
+    ? hardware.gpus
+        .map((gpu, index) =>
+          row(
+            gpu.unified ? `${gpu.name} unified memory` : `${gpu.name} VRAM`,
+            ({ variant }) => comparisonMemory(variant, variant?.gpus[index]),
+          ),
+        )
+        .join("")
+    : row("GPU VRAM requirement", ({ variant }) => comparisonMemory(variant));
+  return `${back}<article class="panel comparison-panel">
+    <div class="panel-header"><h2>Selected model comparison</h2></div>
+    ${discoveryDevice(hardware)}
+    <div class="table-scroll comparison-scroll"><table class="comparison-table" style="--model-count:${columns.length}" aria-label="Selected model comparison">
+      <thead><tr><th scope="col">Model</th>${columns.map(({ model }) => `<th scope="col"><h3>${esc(model.repo)}</h3><small>${model.revision ? `Revision ${esc(model.revision.slice(0, 12))}` : "Revision unknown"}</small>${model.issue ? `<small class="comparison-issue">${esc(model.issue)}</small>` : ""}</th>`).join("")}</tr></thead>
+      <tbody>
+      ${row("Model variant", ({ model, variant }, index) => (model.variants.length ? `<select class="comparison-variant" data-comparison-variant="${index}" aria-label="Variant for ${esc(model.repo)}">${model.variants.map((choice) => `<option value="${esc(choice.filename)}" ${choice.filename === variant.filename ? "selected" : ""}>${esc(choice.filename || "Complete SafeTensors / MLX checkpoint")} · ${comparisonSize(choice)}</option>`).join("")}</select>` : "Unavailable"))}
+      ${row("Format", ({ variant }) => esc(variant?.format ? format(variant.format) : "Unconfirmed"))}
+      ${row("Quantization / precision", ({ variant }) => `<strong>${esc(variant?.quantization || "Unknown")}</strong>${variant?.quantization_source ? `<small>${esc(variant.quantization_source)}</small>` : ""}`)}
+      ${row("Download size", ({ variant }) => comparisonSize(variant))}
+      ${row("Weight size", ({ variant }) => memorySize(variant?.weight_bytes))}
+      ${row("CPU RAM requirement", ({ variant }) => comparisonMemory(variant, variant?.cpu))}
+      ${gpuRows}
+      <tr class="comparison-section"><th colspan="${columns.length + 1}" scope="colgroup">AI application compatibility</th></tr>
+      ${engines.map((engine) => row(engine.name, ({ variant }) => comparisonEngine(variant?.compatibility?.[engine.id]))).join("")}
+      ${row("Download", ({ model, variant }, index) => `<button class="primary" data-comparison-inspect="${index}">Inspect model</button>`)}
+      </tbody></table></div>
+    <p class="comparison-note">Memory estimates assume a short context and weights loaded at their downloaded precision. GPU requirements assume full offload. GPU inference may also need host RAM for loading. Unified memory is shared with the CPU. Actual RAM and VRAM usage, speed and engine support depend on the runtime, quantization and model architecture. Candidate engine support is based on the selected file format and platform.</p>
+    </article>`;
+}
+
+function wireComparison() {
+  $("#back-discovery")?.addEventListener("click", () => navigate("discover"));
+  $("#retry-comparison")?.addEventListener(
+    "click",
+    () => void openComparison(),
+  );
+  document.querySelectorAll("[data-comparison-variant]").forEach((control) => {
+    control.onchange = () => {
+      const model =
+        state.comparison.data.models[Number(control.dataset.comparisonVariant)];
+      state.comparison.choices.set(model.repo, control.value);
+      const selection = state.compareSelection.find(
+        (entry) => entry.repo === model.repo,
+      );
+      if (selection) selection.filename = control.value;
+      const index = control.dataset.comparisonVariant;
+      render();
+      document.querySelector(`[data-comparison-variant="${index}"]`)?.focus();
+    };
+  });
+  document.querySelectorAll("[data-comparison-inspect]").forEach((control) => {
+    control.onclick = () =>
+      run(() => {
+        const model =
+          state.comparison.data.models[
+            Number(control.dataset.comparisonInspect)
+          ];
+        const variant = selectedComparisonVariant(model);
+        return downloadDialog({
+          repo: model.repo,
+          revision: model.revision,
+          filename: variant?.filename,
+        });
+      });
+  });
+}
+
+function wireDiscovery() {
+  $("#compare-models")?.addEventListener("click", () => void openComparison());
+  document.querySelectorAll("[data-compare-repo]").forEach((control) => {
+    control.onchange = () =>
+      setComparisonSelection(control.dataset.compareRepo, control.checked);
+  });
+  document.querySelectorAll("[data-remove-comparison]").forEach((control) => {
+    control.onclick = () =>
+      setComparisonSelection(control.dataset.removeComparison, false);
+  });
+  $("#discovery-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    state.discovery.query = $("#discovery-query").value.trim();
+    state.discovery.format = $("#discovery-format").value;
+    void loadDiscovery();
+  });
+  $("#discovery-fit-only")?.addEventListener("change", (event) => {
+    state.discovery.comfortableOnly = event.target.checked;
+    render();
+  });
+  $("#discovery-more")?.addEventListener(
+    "click",
+    () => void loadDiscovery(true),
+  );
+  document.querySelectorAll("[data-discover-repo]").forEach((control) => {
+    control.onclick = () =>
+      run(() => {
+        const model = state.discovery.models.find(
+          (entry) => entry.repo === control.dataset.discoverRepo,
+        );
+        if (model)
+          return downloadDialog({
+            repo: model.repo,
+            revision: model.revision,
+            filename: model.variant?.filename,
+          });
+      });
+  });
+}
+
+const benchmarkRuntimes = {
+  gguf: {
+    id: "llama_cpp",
+    name: "llama.cpp",
+    pathKey: "llama_cpp",
+    executable: "llama-completion",
+  },
+  mlx: {
+    id: "mlx",
+    name: "MLX-LM",
+    pathKey: "python",
+    executable: "Python with mlx-lm",
+  },
+  safe_tensors: {
+    id: "transformers",
+    name: "Transformers",
+    pathKey: "python",
+    executable: "Python with torch and transformers",
+  },
+};
+function benchmarkModelKey(model) {
+  return JSON.stringify([model.id, model.root]);
+}
+function benchmarkModels() {
+  return [
+    ...new Map(
+      [...state.catalog.models, ...state.scan].map((model) => [
+        benchmarkModelKey(model),
+        model,
+      ]),
+    ).values(),
+  ];
+}
+function benchmarkModel() {
+  const models = benchmarkModels();
+  return (
+    models.find(
+      (model) => benchmarkModelKey(model) === state.benchmark.modelKey,
+    ) || models[0]
+  );
+}
+function benchmarkExecutable(runtime) {
+  return runtime
+    ? localStorage.getItem(`uma.benchmark.${runtime.pathKey}`) ||
+        state.benchmark.paths?.[runtime.pathKey] ||
+        ""
+    : "";
+}
+function benchmarkTime(ms) {
+  return ms == null
+    ? "Unavailable"
+    : ms < 1000
+      ? `${ms.toFixed(1)} ms`
+      : `${(ms / 1000).toFixed(2)} s`;
+}
+function benchmarkMemory(bytes) {
+  return bytes == null ? "Unavailable" : memorySize(bytes);
+}
+function benchmarkRuntimeName(runtimeId) {
+  return (
+    Object.values(benchmarkRuntimes).find((runtime) => runtime.id === runtimeId)
+      ?.name || runtimeId
+  );
+}
+
+function benchmarkResult(result) {
+  const gpuValue =
+    result.mode === "cpu"
+      ? "CPU mode"
+      : result.unified_memory
+        ? "Shared memory"
+        : benchmarkMemory(result.peak_vram_bytes);
+  return `<article class="panel benchmark-result"><div class="panel-header"><div><h2>${esc(result.model_name)}</h2><small>${esc(benchmarkRuntimeName(result.runtime))} · ${result.mode.toUpperCase()} · ${new Date(result.timestamp * 1000).toLocaleString()}</small></div>${badge("Completed")}</div>
+    <div class="benchmark-metrics">
+      <div class="card"><span class="label">Tokens per second</span><div class="metric mint">${result.tokens_per_second.toFixed(2)}</div><small>${result.throughput_kind === "decode" ? "Decode throughput" : "Prompt and generation throughput"} · ${result.generated_tokens} measured tokens</small></div>
+      <div class="card"><span class="label">Model loading time</span><div class="metric">${benchmarkTime(result.load_ms)}</div><small>Runtime-reported load timing</small></div>
+      <div class="card"><span class="label">Peak RAM</span><div class="metric">${benchmarkMemory(result.peak_ram_bytes)}</div><small>Process peak resident memory</small></div>
+      <div class="card"><span class="label">Peak dedicated VRAM</span><div class="metric">${gpuValue}</div><small>${result.mode === "cpu" ? "GPU offload disabled" : result.unified_memory ? "GPU and CPU share unified memory" : result.peak_vram_bytes == null ? "Dedicated VRAM measurement unavailable" : "Sampled process GPU memory"}</small></div>
+      ${result.peak_unified_bytes != null ? `<div class="card"><span class="label">Peak unified memory footprint</span><div class="metric">${benchmarkMemory(result.peak_unified_bytes)}</div><small>Process memory high-water mark</small></div>` : ""}
+      ${result.gpu_peak_bytes != null ? `<div class="card"><span class="label">GPU allocator peak</span><div class="metric">${benchmarkMemory(result.gpu_peak_bytes)}</div><small>${esc(result.gpu_peak_source || "Runtime allocator measurement")}</small></div>` : ""}
+    </div><p>Requested ${result.requested_tokens} tokens · Total elapsed ${benchmarkTime(result.elapsed_ms)} · Local runtime</p>
+    </article>`;
+}
+
+function benchmarks() {
+  const b = state.benchmark;
+  const models = benchmarkModels();
+  const selected = benchmarkModel();
+  const runtime = selected && benchmarkRuntimes[selected.format];
+  return `<article class="panel"><div class="panel-header"><h2>Run a benchmark</h2>${b.running ? badge(b.cancelling ? "Stopping" : "Running", "warn") : ""}</div>
+    <p>Choose a library or discovered model and an installed inference runtime. Each run uses the same short prompt in a fresh process.</p>
+    ${
+      models.length
+        ? `<form id="benchmark-form" class="fields"><label>Model<select id="benchmark-model" ${b.running ? "disabled" : ""}>${models.map((model, index) => `<option value="${index}" ${model === selected ? "selected" : ""}>${esc(model.name)} · ${esc(format(model.format))} · ${size(model.bytes)}</option>`).join("")}</select></label><p class="path">${esc(selected.root)}</p>
+      <div class="benchmark-settings"><label>Runtime<input readonly value="${esc(runtime?.name || "Unavailable")}"></label><label>Compute device<select id="benchmark-mode" ${b.running ? "disabled" : ""}><option value="gpu" ${b.mode === "gpu" ? "selected" : ""}>GPU / acceleration</option><option value="cpu" ${b.mode === "cpu" ? "selected" : ""}>CPU</option></select></label><label>Output tokens<select id="benchmark-tokens" ${b.running ? "disabled" : ""}>${[32, 64, 128, 256].map((tokens) => `<option ${b.tokens === tokens ? "selected" : ""}>${tokens}</option>`).join("")}</select></label></div>
+      ${runtime ? `<label>${esc(runtime.executable)} executable<div class="benchmark-executable"><input id="benchmark-executable" placeholder="Select a local executable" value="${esc(benchmarkExecutable(runtime))}" ${b.running ? "disabled" : ""}><button type="button" id="choose-benchmark-runtime" class="secondary" ${b.running ? "disabled" : ""}>Choose</button></div></label>` : "<p>This model format has no benchmark runtime.</p>"}
+      <div class="actions">${b.running ? `<button type="button" id="cancel-benchmark" class="danger" ${b.cancelling ? "disabled" : ""}>Cancel benchmark</button>` : `<button type="submit" class="primary" ${runtime ? "" : "disabled"}>Run benchmark</button>`}</div></form>`
+        : empty(
+            "No local models yet",
+            "Download, migrate, or scan a model to benchmark it.",
+            button("benchmark-browse-models", "View models"),
+          )
+    }
+    ${b.running ? '<div class="benchmark-running"><progress aria-label="Benchmark running"></progress><p role="status">Loading model and measuring inference…</p></div>' : ""}
+    ${b.error ? `<div class="warning benchmark-error">${esc(b.error)}</div>` : ""}
+    </article>
+    ${b.result ? benchmarkResult(b.result) : ""}
+    <article class="panel"><div class="panel-header"><h2>Benchmark history</h2></div>
+    ${
+      b.history.length
+        ? `<div class="table-scroll"><table class="data-table"><thead><tr><th>Model</th><th>Runtime</th><th>Tokens/sec</th><th>Load time</th><th>Peak RAM</th><th></th></tr></thead><tbody>${b.history.map((result, index) => `<tr><td><strong>${esc(result.model_name)}</strong><br><small>${new Date(result.timestamp * 1000).toLocaleString()}</small></td><td>${esc(benchmarkRuntimeName(result.runtime))} · ${result.mode.toUpperCase()}</td><td>${result.tokens_per_second.toFixed(2)}</td><td>${benchmarkTime(result.load_ms)}</td><td>${benchmarkMemory(result.peak_ram_bytes)}</td><td><button class="secondary" data-benchmark-result="${index}">View result</button></td></tr>`).join("")}</tbody></table></div>`
+        : "<p>Completed benchmarks will appear here.</p>"
+    }
+    </article>`;
+}
+
+async function refreshBenchmarks() {
+  const library = state.library;
+  try {
+    const paths = await invoke("benchmark_runtime_paths");
+    const history = library
+      ? await invoke("benchmark_history", { library })
+      : [];
+    if (state.library !== library) return;
+    state.benchmark.paths = paths;
+    const result = state.benchmark.result;
+    state.benchmark.history =
+      result && !history.some((entry) => entry.id === result.id)
+        ? [result, ...history]
+        : history;
+  } catch (error) {
+    if (state.library === library) state.benchmark.error = String(error);
+  }
+  if (state.page === "benchmarks") render();
+}
+
+async function startBenchmark() {
+  const b = state.benchmark;
+  if (b.running) return;
+  const model = benchmarkModel();
+  const runtime = model && benchmarkRuntimes[model.format];
+  if (!runtime) return;
+  const executable = $("#benchmark-executable").value.trim();
+  if (!executable) {
+    b.error = "Select the installed runtime executable.";
+    render();
+    return;
+  }
+  b.modelKey = benchmarkModelKey(model);
+  b.mode = $("#benchmark-mode").value;
+  b.tokens = Number($("#benchmark-tokens").value);
+  localStorage.setItem(`uma.benchmark.${runtime.pathKey}`, executable);
+  if (!state.library) {
+    await chooseLibrary();
+    if (!state.library) return;
+    b.modelKey = benchmarkModelKey(model);
+  }
+  const library = state.library;
+  b.running = true;
+  b.cancelling = false;
+  b.error = "";
+  b.result = null;
+  render();
+  try {
+    const result = await invoke("run_benchmark", {
+      library,
+      request: {
+        model,
+        runtime: runtime.id,
+        executable,
+        mode: b.mode,
+        tokens: b.tokens,
+      },
+    });
+    b.result = result;
+    b.history = [
+      result,
+      ...b.history.filter((entry) => entry.id !== result.id),
+    ];
+  } catch (error) {
+    b.error = String(error);
+  } finally {
+    b.running = false;
+    b.cancelling = false;
+    if (state.page === "benchmarks") render();
+  }
+}
+
+function wireBenchmarks() {
+  $("#benchmark-form")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void startBenchmark();
+  });
+  $("#benchmark-model")?.addEventListener("change", (event) => {
+    state.benchmark.modelKey = benchmarkModelKey(
+      benchmarkModels()[Number(event.target.value)],
+    );
+    state.benchmark.mode = $("#benchmark-mode").value;
+    state.benchmark.tokens = Number($("#benchmark-tokens").value);
+    state.benchmark.error = "";
+    render();
+  });
+  $("#benchmark-mode")?.addEventListener("change", (event) => {
+    state.benchmark.mode = event.target.value;
+  });
+  $("#benchmark-tokens")?.addEventListener("change", (event) => {
+    state.benchmark.tokens = Number(event.target.value);
+  });
+  $("#choose-benchmark-runtime")?.addEventListener("click", async () => {
+    try {
+      const runtime = benchmarkRuntimes[benchmarkModel()?.format];
+      const path = await invoke("plugin:dialog|open", {
+        options: { multiple: false, title: `Choose ${runtime.executable}` },
+      });
+      if (path) {
+        localStorage.setItem(`uma.benchmark.${runtime.pathKey}`, path);
+        const input = $("#benchmark-executable");
+        if (input) input.value = path;
+      }
+    } catch (error) {
+      state.benchmark.error = String(error);
+      render();
+    }
+  });
+  $("#cancel-benchmark")?.addEventListener("click", async () => {
+    state.benchmark.cancelling = true;
+    render();
+    try {
+      const accepted = await invoke("cancel_benchmark");
+      if (!accepted && state.benchmark.running) {
+        state.benchmark.cancelling = false;
+        render();
+      }
+    } catch (error) {
+      state.benchmark.cancelling = false;
+      state.benchmark.error = String(error);
+      render();
+    }
+  });
+  $("#benchmark-browse-models")?.addEventListener("click", () =>
+    navigate("library"),
+  );
+  document.querySelectorAll("[data-benchmark-result]").forEach((control) => {
+    control.onclick = () => {
+      state.benchmark.result =
+        state.benchmark.history[Number(control.dataset.benchmarkResult)];
+      render();
+      $(".benchmark-result")?.scrollIntoView({ block: "start" });
+    };
+  });
+}
+
 function navigate(page) {
   state.page = page;
   state.filter = "";
   render();
+  if (page === "optimization") void refreshOptimization();
   if (page === "activity") void refreshDownloads();
+  if (page === "unsloth") void refreshUnsloth();
+  if (page === "benchmarks") void refreshBenchmarks();
+  if (page === "playground") void refreshPlayground();
+  if (page === "discover" && state.discovery.models === null)
+    void loadDiscovery();
   scheduleDownloadPolling();
 }
 function render() {
-  const activePage = state.page === "duplicates" ? "library" : state.page;
+  const activePage =
+    state.page === "duplicates"
+      ? "library"
+      : state.page === "comparison"
+        ? "discover"
+        : state.page;
   document.querySelectorAll("nav button").forEach((b) => {
     b.classList.toggle("active", b.dataset.page === activePage);
     b.setAttribute(
@@ -778,16 +1560,35 @@ function render() {
   $("#sidebar-path").textContent = state.library || "Choose a folder to start";
   $("#content").innerHTML = {
     overview,
+    optimization,
     library,
     activity,
+    discover,
+    comparison,
+    benchmarks,
+    playground,
     duplicates,
     engines,
+    unsloth,
     jobs,
     settings,
   }[state.page]();
+  wireOptimization();
+  wireUnsloth();
   wireCompanion();
+  wireDiscovery();
+  wireComparison();
+  wireBenchmarks();
+  wirePlayground();
   $("#choose-library")?.addEventListener("click", () => run(chooseLibrary));
   $("#download-model")?.addEventListener("click", () => run(downloadDialog));
+  $("#check-hardware")?.addEventListener("click", () =>
+    run(async () => {
+      notice("Checking local device memory…");
+      state.hardware = await invoke("detect_hardware");
+      notice("");
+    }),
+  );
   $("#download-list")?.addEventListener("click", (event) => {
     const control = event.target.closest("[data-retry-download]");
     if (control && !control.disabled) {
@@ -797,6 +1598,9 @@ function render() {
       if (job) retryDownload(job);
     }
   });
+  $("#optimize-existing")?.addEventListener("click", () =>
+    navigate("optimization"),
+  );
   $("#find-duplicates")?.addEventListener("click", () =>
     run(chooseScanFolders),
   );

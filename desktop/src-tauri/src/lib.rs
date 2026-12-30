@@ -52,6 +52,8 @@ pub struct Engine {
     pub name: String,
     pub detected: bool,
     pub root: Option<PathBuf>,
+    #[serde(default)]
+    pub scan_roots: Vec<PathBuf>,
     pub note: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +71,8 @@ pub struct Mapping {
 pub struct Migration {
     pub id: String,
     pub root: PathBuf,
+    #[serde(default)]
+    pub model_folder: Option<PathBuf>,
     pub model: Bundle,
     pub entries: Vec<Mapping>,
     pub state: String,
@@ -272,11 +276,8 @@ fn bundle_from(
     })
 }
 
-fn checkpoint_bundle(directory: &Path, boundary: &Path) -> Result<Bundle> {
-    let directory = directory.canonicalize()?;
-    let config = directory.join("config.json");
-    let value: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
-    let format = if value
+fn checkpoint_format(value: &serde_json::Value) -> Format {
+    if value
         .get("quantization")
         .is_some_and(|q| q.get("bits").is_some() && q.get("group_size").is_some())
         || value.get("mlx").is_some()
@@ -284,10 +285,20 @@ fn checkpoint_bundle(directory: &Path, boundary: &Path) -> Result<Bundle> {
         Format::Mlx
     } else {
         Format::SafeTensors
-    };
+    }
+}
+
+fn checkpoint_bundle(directory: &Path, boundary: &Path) -> Result<Bundle> {
+    let directory = directory.canonicalize()?;
+    let config = directory.join("config.json");
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(&config)?)?;
+    let format = checkpoint_format(&value);
     let mut paths = Vec::new();
     for entry in WalkDir::new(&directory).follow_links(false) {
         let entry = entry?;
+        if entry.file_name() == "trainer_state.json" || entry.file_name() == "adapter_config.json" {
+            return fail("Training checkpoints and adapters must use Unsloth snapshots; model migration does not preserve training state");
+        }
         if entry.path() == directory {
             continue;
         }
@@ -358,6 +369,7 @@ fn scan_excluding(root: &Path, excluded: Option<&Path>) -> Result<Scan> {
         .filter_entry(|e| {
             excluded != Some(e.path())
                 && (e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'))
+                && !(e.file_type().is_dir() && unsloth::is_training_artifact(e.path()))
         })
     {
         let entry = match entry {
@@ -463,7 +475,7 @@ fn db(root: &Path) -> Result<Connection> {
         return fail("Catalog path is a symbolic link");
     }
     let connection = Connection::open(path)?;
-    connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS downloads(id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS models(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS attachments(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS downloads(id TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS benchmarks(id TEXT PRIMARY KEY, data TEXT NOT NULL);")?;
     Ok(connection)
 }
 fn save_job(connection: &Connection, job: &Migration) -> Result<()> {
@@ -537,8 +549,17 @@ fn lock_library(root: &Path) -> Result<File> {
         .create(true)
         .truncate(false)
         .open(path)?;
-    lock.try_lock()
-        .map_err(|_| "Another model operation is active for this library")?;
+    // A concurrently spawning process can briefly inherit a lock descriptor
+    // before exec closes it. Allow that short contention without bypassing locks.
+    for attempt in 0..=20 {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if attempt < 20 => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
+            Err(_) => return fail("Another model operation is active for this library"),
+        }
+    }
     Ok(lock)
 }
 fn safe_store_dir(root: &Path, relative: &Path) -> Result<PathBuf> {
@@ -580,7 +601,8 @@ pub fn catalog(library: &Path) -> Result<Catalog> {
         .collect::<Result<Vec<_>>>()?;
     Ok(Catalog {
         models,
-        backup_bytes: guided::backup_bytes(&jobs),
+        backup_bytes: guided::backup_bytes(&jobs)
+            .saturating_add(optimization::retirement_backup_bytes(&root)?),
         jobs,
         attachments,
     })
@@ -594,6 +616,9 @@ pub fn preview(library: &Path, model: &Bundle) -> Result<Migration> {
 
 fn recheck_model(root: &Path, model: &Bundle) -> Result<Bundle> {
     let source_root = model.root.canonicalize()?;
+    if source_root.ancestors().any(unsloth::is_training_artifact) {
+        return fail("Use independent Unsloth snapshots for training checkpoints and adapters");
+    }
     if source_root.starts_with(root) || model.files.is_empty() {
         return fail("Select a nonempty model outside the library");
     }
@@ -664,9 +689,6 @@ fn plan_migration(
             if source.starts_with(root) {
                 return fail("Source resolves into the central library");
             }
-            if guided && !guided::same_volume(&source, root)? {
-                return fail("A source is on a different volume from the library; scan again");
-            }
             for app in apps {
                 verification
                     .entry(app.clone())
@@ -715,6 +737,7 @@ fn plan_migration(
     let job = Migration {
         id,
         root: root.to_owned(),
+        model_folder: None,
         logical_bytes: entries.iter().map(|entry| entry.bytes).sum(),
         already_stored_bytes: already,
         temporary_bytes: temporary,
@@ -806,6 +829,13 @@ pub fn apply(library: &Path, id: &str) -> Result<Migration> {
     if !matches!(job.state.as_str(), "preview" | "applying") {
         return fail("Job is not pending");
     }
+    if job
+        .entries
+        .iter()
+        .any(|entry| entry.source.ancestors().any(unsloth::is_training_artifact))
+    {
+        return fail("A migration source now contains training state; preserve its originals and use an independent Unsloth snapshot");
+    }
     if job.state == "preview"
         && available_space(&root).is_some_and(|space| space < job.temporary_bytes)
     {
@@ -874,8 +904,8 @@ pub fn apply(library: &Path, id: &str) -> Result<Migration> {
         if !link_stage.exists()
             && !same_file::is_same_file(&item.source, &item.destination).unwrap_or(false)
         {
-            fs::hard_link(&item.destination, &link_stage)
-                .map_err(|e| format!("Cannot share across these volumes or permissions: {e}"))?;
+            make_reference(&item.destination, &link_stage)
+                .map_err(|e| format!("Cannot create a model reference on this volume (Windows may require Developer Mode): {e}"))?;
         }
         if link_stage.exists() && !same_file::is_same_file(&link_stage, &item.destination)? {
             return fail("Unexpected link staging file");
@@ -902,7 +932,10 @@ pub fn apply(library: &Path, id: &str) -> Result<Migration> {
         job.entries[index].replaced = true;
         save_job(&connection, &job)?;
     }
-    job.model.root = root.join("models").join(&job.model.id);
+    job.model.root = job
+        .model_folder
+        .clone()
+        .unwrap_or_else(|| root.join("models").join(&job.model.id));
     job.model.source_boundary = Some(root.clone());
     connection.execute(
         "INSERT INTO models(id,data) VALUES (?1,?2) ON CONFLICT(id) DO NOTHING",
@@ -924,7 +957,11 @@ pub fn finalize(library: &Path, id: &str) -> Result<Migration> {
     if job.verification.iter().any(|check| !check.confirmed) {
         return fail("Confirm successful inference in each application before releasing backups");
     }
-    let sources: BTreeSet<_> = job.entries.iter().map(|entry| &entry.source).collect();
+    let sources: BTreeSet<_> = job
+        .entries
+        .iter()
+        .filter_map(|entry| entry.source.canonicalize().ok())
+        .collect();
     for path in job.verification.iter().flat_map(|check| &check.paths) {
         if !path
             .canonicalize()
@@ -1082,10 +1119,7 @@ pub fn engines() -> Vec<Engine> {
         .map(PathBuf::from)
         .unwrap_or_else(|| home.join(".ollama/models"));
     let lm = home.join(".lmstudio/models");
-    let hf = std::env::var_os("HF_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".cache/huggingface"))
-        .join("hub");
+    let hf = unsloth::huggingface_root(&home);
     let specs = [
         (
             "lmstudio",
@@ -1101,6 +1135,12 @@ pub fn engines() -> Vec<Engine> {
         ),
         ("llamacpp", "llama.cpp", None, "Direct GGUF path"),
         ("koboldcpp", "KoboldCpp", None, "Direct GGUF path"),
+        (
+            "unsloth",
+            "Unsloth Desktop / Studio",
+            Some(hf.clone()),
+            "GGUF, compatible SafeTensors and Apple Silicon MLX. Add the central library under On Device → Custom folders. Manage training artifacts in Unsloth checkpoints.",
+        ),
         (
             "vllm",
             "vLLM",
@@ -1122,12 +1162,22 @@ pub fn engines() -> Vec<Engine> {
     ];
     specs
         .into_iter()
-        .map(|(id, name, root, note)| Engine {
-            id: id.into(),
-            name: name.into(),
-            detected: root.as_ref().is_some_and(|p| p.is_dir()),
-            root,
-            note: note.into(),
+        .map(|(id, name, root, note)| {
+            let mut roots = root.iter().cloned().collect::<Vec<_>>();
+            if id == "unsloth" {
+                roots.extend(unsloth::suggested_roots());
+                roots.sort();
+                roots.dedup();
+            }
+            let scan_roots = roots.into_iter().filter(|p| p.is_dir()).collect::<Vec<_>>();
+            Engine {
+                id: id.into(),
+                name: name.into(),
+                detected: !scan_roots.is_empty(),
+                root: scan_roots.first().cloned().or(root),
+                scan_roots,
+                note: note.into(),
+            }
         })
         .collect()
 }
@@ -1138,6 +1188,8 @@ pub fn compatibility(format: &Format) -> BTreeMap<String, String> {
         let status = match (&engine.id[..], format) {
             ("lmstudio" | "llamacpp" | "koboldcpp" | "ollama", Format::Gguf) => "candidate",
             ("vllm", Format::Gguf) => "conditional",
+            ("unsloth", Format::Gguf | Format::SafeTensors) => "candidate",
+            ("unsloth", Format::Mlx) => "conditional",
             ("vllm" | "transformers", Format::SafeTensors) => "candidate",
             ("lmstudio" | "mlx", Format::Mlx)
                 if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") =>
@@ -1152,10 +1204,15 @@ pub fn compatibility(format: &Format) -> BTreeMap<String, String> {
     map
 }
 
+pub mod benchmark;
 pub mod companion;
 pub mod download;
 pub mod guided;
+pub mod hardware;
 mod health;
+pub mod optimization;
+pub mod playground;
+pub mod unsloth;
 pub use health::{inspect_health, inspect_model_health, repair_reference, Health, ReferenceRepair};
 
 fn store_attachment(connection: &Connection, attachment: &Attachment) -> Result<()> {

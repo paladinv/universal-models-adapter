@@ -105,13 +105,17 @@ fn endpoint(parts: &[&str]) -> Result<Url> {
 }
 
 pub fn list(repo: &str, revision: &str, token: &str) -> Result<Repository> {
+    list_with_client(&http(), repo, revision, token)
+}
+
+fn list_with_client(client: &Agent, repo: &str, revision: &str, token: &str) -> Result<Repository> {
     let (owner, name) = repo_parts(repo)?;
     if revision.is_empty() {
         return Err("Specify a revision or main".into());
     }
     let mut url = endpoint(&["api", "models", owner, name, "revision", revision])?;
     url.query_pairs_mut().append_pair("blobs", "true");
-    let value: Value = get(&http(), url, token, None)?.into_json()?;
+    let value: Value = get(client, url, token, None)?.into_json()?;
     let commit = value
         .get("sha")
         .and_then(Value::as_str)
@@ -808,3 +812,5 @@ mod tests {
         assert_eq!(fs::read(stage.join(&first.name)).unwrap(), b"{}");
     }
 }
+
+pub mod discovery;

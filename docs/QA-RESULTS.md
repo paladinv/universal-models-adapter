@@ -69,3 +69,18 @@ The additional opt-in integration tests are `real_ollama_manifest_survives_share
 - Verify desktop pairing over a real private VPN and LAN. The first implementation uses manual HTTPS endpoint entry and existing migration jobs. Discovered hosts, new remote import/scan jobs, and persistent desktop pairing are later work.
 - Exercise mobile downloads and complete-bundle imports on Files and SAF providers. The new flows reuse verified completed weights. Byte-level transfer resume, background completion, and a consumer copy fallback remain open.
 - Catalog cleanup and uninstall workflows, migration cancellation after staging starts, and signing/notarization/store release remain open. Exact engine versions, installers, and privacy reports are release gates.
+
+## Existing-model optimization
+
+The optimization workflow adds 14 routine filesystem/plan tests alongside the existing core, Unsloth, and migration tests. Checks cover review-only planning, unique models, optimistic edit revisions, path containment, physical backing-file accounting, independent-action failures, pause/recovery, inference gates, source retirement, LM Studio digest naming, and safe native registration retries.
+
+Controlled-IPC browser checks in `qa/optimization-ui.mjs` passed for app discovery, custom source labels, saved plans, editable conversion presets, unsaved edits surviving navigation, execution confirmation, per-app verification, backup release, and desktop viewport fit. The existing `qa/desktop-ui.mjs` regression workflow also passed. Screenshots are in `.build/output/playwright/optimization-plan.png` and `optimization-progress.png`.
+
+Explicit local smoke checks passed using tiny randomly generated fixtures, without fetching model weights:
+
+- Full-precision Llama checkpoint → quantized GGUF through the pinned llama.cpp converter and installed quantizer.
+- Full-precision Llama checkpoint → 4-bit MLX, followed by actual CPU text generation.
+- LoRA merge through PEFT, with merged logits matching base-plus-adapter inference and unchanged original adapter bytes.
+- Gemma 3 multimodal checkpoint → language GGUF plus matching projector/encoder GGUF. Both files were structurally reloaded and published as one bundle; actual modality inference remains a separate app check.
+
+The tiny fixture check correctly rejected unsupported tokenizer and legacy/Pixtral projector combinations before publication. Those failures informed the supported fixture/recipe boundary; they do not establish support for arbitrary models. Managed environment downloads/builds, native app versions, Windows runtime behavior, and real transfers between separately mounted drives were not all exercised here. Symbolic reference verification/cleanup was tested independently, and individual target-app inference is required before backup release.

@@ -11,7 +11,7 @@ for arg in "$@"; do if [ "$arg" = "--release" ]; then profile=release; fi; done
 cargo build --locked --features desktop --manifest-path desktop/src-tauri/Cargo.toml "$@"
 APP="$ROOT/.build/products/Universal Models Adapter.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$CARGO_TARGET_DIR/$profile/uma" "$APP/Contents/MacOS/uma"
+cp "$CARGO_TARGET_DIR/$profile/universal-models-adapter" "$APP/Contents/MacOS/uma"
 cp desktop/src-tauri/icons/icon.icns "$APP/Contents/Resources/icon.icns"
 cp desktop/src-tauri/PrivacyInfo.xcprivacy "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
 cat > "$APP/Contents/Info.plist" <<'PLIST'

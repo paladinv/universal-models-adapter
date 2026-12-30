@@ -1,0 +1,333 @@
+// Controlled IPC UI checks; filesystem recovery is covered by Rust tests.
+import assert from "node:assert/strict";
+import { mkdir } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+const { chromium } = await import(
+  process.env.PLAYWRIGHT_MODULE
+    ? pathToFileURL(process.env.PLAYWRIGHT_MODULE)
+    : "playwright"
+);
+const root = resolve(import.meta.dirname, "..");
+const output = resolve(root, ".build/output/playwright");
+await mkdir(output, { recursive: true });
+const browser = await chromium.launch({
+  headless: true,
+  executablePath: process.env.CHROMIUM_EXECUTABLE,
+});
+const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+const errors = [];
+page.on("pageerror", (error) => errors.push(error.message));
+await page.addInitScript(() => {
+  const apps = [
+    {
+      id: "lmstudio",
+      name: "LM Studio",
+      installed: false,
+      evidence: [],
+      folders: [{ path: "/fixture/lmstudio", exists: true }],
+    },
+    {
+      id: "ollama",
+      name: "Ollama",
+      installed: true,
+      evidence: ["Executable: /fixture/bin/ollama"],
+      folders: [{ path: "/fixture/ollama", exists: true }],
+    },
+    {
+      id: "unsloth",
+      name: "Unsloth",
+      installed: false,
+      evidence: [],
+      folders: [],
+    },
+    {
+      id: "huggingface",
+      name: "Hugging Face cache",
+      installed: false,
+      evidence: [],
+      folders: [{ path: "/fixture/hf", exists: true }],
+    },
+  ];
+  const model = {
+    id: "weights",
+    name: "Qwen3 8B <model>.gguf",
+    format: "gguf",
+    root: "/fixture/lmstudio/qwen",
+    bytes: 6 * 1024 ** 3,
+    files: [],
+  };
+  const settings = {
+    destination: "models/qwen3",
+    recipe: "gguf_q4_k_m",
+    base_key: "",
+    base_provenance: "",
+  };
+  const action = (id, kind, title, selected = false) => ({
+    id,
+    kind,
+    title,
+    reason: "Review source, destination and compatibility before execution.",
+    model_key: "weights",
+    selected,
+    state: "pending",
+    depends_on: [],
+    settings: { ...settings },
+    source_action: null,
+    target_app: null,
+    verified_apps: [],
+    retired_files: [],
+    cleanup_complete: false,
+  });
+  const central = action(
+    "central",
+    "centralize",
+    "Consolidate copies: Qwen3 8B",
+    true,
+  );
+  const convert = action(
+    "convert",
+    "convert",
+    "Create optimized variant: Qwen3 8B",
+  );
+  const setup = action("setup", "setup", "Set up isolated GGUF tools");
+  setup.settings.recipe = "gguf";
+  setup.model_key = "";
+  const plan = {
+    id: "plan-fixture",
+    revision: 1,
+    created: 1798563996,
+    state: "draft",
+    library: "/fixture/library",
+    apps,
+    models: [
+      {
+        key: "weights",
+        copies: [
+          { model, apps: ["LM Studio"], on_library_volume: true },
+          {
+            model: { ...model, root: "/fixture/ollama/blobs" },
+            apps: ["Ollama"],
+            on_library_volume: true,
+          },
+        ],
+        central: null,
+        floating_point: true,
+        architecture: "qwen3",
+        multimodal: false,
+      },
+    ],
+    adapters: [],
+    actions: [setup, central, convert],
+    tools: {
+      python: "/fixture/python",
+      converter: null,
+      quantizer: null,
+      ollama: "/fixture/bin/ollama",
+    },
+    warnings: ["One inaccessible custom folder was skipped."],
+    estimates: {
+      staging_bytes: 6 * 1024 ** 3,
+      recoverable_after_cleanup: 6 * 1024 ** 3,
+      available_bytes: 80 * 1024 ** 3,
+      derived_bytes_estimate: 0,
+      conversion_working_bytes_estimate: 0,
+      note: "Already shared backing files count once. Originals remain retained.",
+    },
+  };
+  window.optimizationRequests = [];
+  window.__TAURI__ = {
+    core: {
+      invoke: async (command, args = {}) => {
+        if (command === "plugin:dialog|open")
+          return args.options.title.includes("central")
+            ? "/fixture/library"
+            : "/fixture/custom";
+        if (command === "library_catalog")
+          return { models: [], jobs: [], attachments: [], backup_bytes: 0 };
+        if (command === "detect_engines") return [];
+        if (command === "companion_status") return null;
+        if (command === "unsloth_command")
+          return { sources: [], snapshots: [], warnings: [] };
+        if (command !== "optimization_command")
+          throw new Error(`Unexpected command: ${command}`);
+        const request = args.request;
+        window.optimizationRequests.push(structuredClone(request));
+        if (request.action === "discover") return { apps, tools: plan.tools };
+        if (request.action === "list")
+          return [
+            {
+              id: plan.id,
+              state: plan.state,
+              revision: plan.revision,
+              created: plan.created,
+              actions: plan.actions.length,
+            },
+          ];
+        if (request.action === "scan" || request.action === "get")
+          return structuredClone(plan);
+        if (request.action === "edit") {
+          assertRevision(request.revision);
+          for (const edit of request.edits)
+            Object.assign(
+              plan.actions.find((a) => a.id === edit.id),
+              edit,
+            );
+          plan.tools = request.tools;
+          plan.estimates.derived_bytes_estimate = plan.actions.find(
+            (a) => a.id === "convert",
+          ).selected
+            ? 3 * 1024 ** 3
+            : 0;
+          plan.revision++;
+          return structuredClone(plan);
+        }
+        if (request.action === "execute") {
+          assertRevision(request.revision);
+          if (!request.apps_closed) throw new Error("Models must be idle");
+          for (const a of plan.actions.filter((a) => a.selected)) {
+            a.state = "awaiting_verification";
+            a.output = { ...model, root: "/fixture/library/models/qwen3" };
+            if (a.kind === "centralize") a.job_id = "job";
+          }
+          plan.state = "awaiting_verification";
+          plan.revision++;
+          return structuredClone(plan);
+        }
+        if (request.action === "verify") {
+          const a = plan.actions.find((a) => a.id === request.action_id);
+          if (a.kind === "centralize" && request.apps.length !== 2)
+            throw new Error("Verify every affected app");
+          a.state = "complete";
+          a.verified_apps = request.apps;
+          plan.revision++;
+          return structuredClone(plan);
+        }
+        if (request.action === "cleanup") {
+          const a = plan.actions.find((a) => a.id === request.action_id);
+          a.cleanup_complete = true;
+          plan.revision++;
+          return structuredClone(plan);
+        }
+        throw new Error(`Unexpected optimization action: ${request.action}`);
+        function assertRevision(revision) {
+          if (revision !== plan.revision) throw new Error("Stale plan");
+        }
+      },
+    },
+  };
+});
+try {
+  await page.goto(pathToFileURL(resolve(root, "desktop/ui/index.html")).href);
+  await page
+    .getByRole("button", { name: "Optimize models", exact: true })
+    .click();
+  await page
+    .getByText("Installation unconfirmed", { exact: true })
+    .first()
+    .waitFor();
+  await page.getByRole("button", { name: "Choose central library" }).click();
+  await page.getByRole("button", { name: "Add custom folder" }).click();
+  await page.locator('[data-opt-folder-label="3"]').fill("Custom runtime");
+  await page.getByRole("button", { name: "Scan and suggest plan" }).click();
+  await page
+    .getByRole("heading", { name: "Your suggested action plan" })
+    .waitFor();
+  assert.equal(await page.locator("script script").count(), 0);
+  assert.ok(
+    (await page.locator("#content").innerText()).includes(
+      "Qwen3 8B <model>.gguf",
+    ),
+  );
+  const scan = await page.evaluate(() =>
+    window.optimizationRequests.find((r) => r.action === "scan"),
+  );
+  assert.equal(
+    scan.folders.find((f) => f.path === "/fixture/custom").app,
+    "Custom runtime",
+  );
+  await page.screenshot({
+    path: resolve(output, "optimization-plan.png"),
+    fullPage: true,
+  });
+  await page
+    .locator(".opt-optional > summary", { hasText: "Create optimized variant" })
+    .click();
+  await page.locator('[data-opt-action="convert"] [data-opt-select]').check();
+  await page
+    .locator('[data-opt-action="convert"] select')
+    .selectOption("gguf_q5_k_m");
+  await page.getByRole("button", { name: "Overview", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Optimize models", exact: true })
+    .click();
+  await page.locator('[data-opt-action="convert"] select').waitFor();
+  assert.equal(
+    await page.locator('[data-opt-action="convert"] select').inputValue(),
+    "gguf_q5_k_m",
+  );
+  assert.ok(
+    await page
+      .locator('[data-opt-action="convert"] [data-opt-select]')
+      .isChecked(),
+  );
+  await page
+    .getByRole("button", { name: "Save adjustments", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Save adjustments", exact: true })
+    .waitFor();
+  const edited = await page.evaluate(() =>
+    window.optimizationRequests.filter((r) => r.action === "edit").at(-1),
+  );
+  assert.equal(
+    edited.edits.find((a) => a.id === "convert").settings.recipe,
+    "gguf_q5_k_m",
+  );
+  assert.ok(edited.edits.find((a) => a.id === "convert").selected);
+  await page.getByRole("button", { name: "Review and execute" }).click();
+  await page.getByRole("button", { name: "Execute selected plan" }).click();
+  await page
+    .getByRole("status")
+    .filter({ hasText: "Confirm the source files are idle" })
+    .waitFor();
+  assert.equal(
+    await page.evaluate(
+      () =>
+        window.optimizationRequests.filter((r) => r.action === "execute")
+          .length,
+    ),
+    0,
+  );
+  await page.getByRole("button", { name: "Review and execute" }).click();
+  await page.locator("#opt-idle").check();
+  await page.getByRole("button", { name: "Execute selected plan" }).click();
+  await page.locator('[data-opt-action="central"] [data-opt-verify]').waitFor();
+  await page.locator('[data-opt-action="central"] [data-opt-verify]').click();
+  await page.locator('[data-opt-confirm-app="0"]').check();
+  await page.locator('[data-opt-confirm-app="1"]').check();
+  await page.getByRole("button", { name: "Save inference checks" }).click();
+  await page.locator('[data-opt-cleanup="central"]').waitFor();
+  await page.locator('[data-opt-cleanup="central"]').click();
+  await page.getByRole("button", { name: "Release verified backups" }).click();
+  await page
+    .locator('[data-opt-cleanup="central"]')
+    .waitFor({ state: "detached" });
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await page.screenshot({
+    path: resolve(output, "optimization-progress.png"),
+    fullPage: true,
+  });
+  assert.ok(
+    await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    ),
+    "Page should fit the desktop viewport",
+  );
+  assert.deepEqual(errors, []);
+  console.log(
+    "Optimization UI: discovery, custom folders, plan edits, execution confirmation, verification, cleanup, and viewport checks passed.",
+  );
+} finally {
+  await browser.close();
+}

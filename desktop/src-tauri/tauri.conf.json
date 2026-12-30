@@ -24,6 +24,7 @@
   },
   "bundle": {
     "active": true,
+    "useLocalToolsDir": true,
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -34,6 +35,15 @@
     ],
     "category": "Utilities",
     "shortDescription": "One library for your local AI models",
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper",
+        "silent": true
+      }
+    },
     "resources": [
       "PrivacyInfo.xcprivacy"
     ]

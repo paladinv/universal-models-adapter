@@ -4294,6 +4294,7 @@ dependencies = [
  "url",
  "uuid",
  "walkdir",
+ "windows",
 ]
 
 [[package]]
